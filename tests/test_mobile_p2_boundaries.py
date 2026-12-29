@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import subprocess
 import sys
@@ -16,7 +18,7 @@ except Exception:
     pass
 
 
-def test_android_only_browser_and_network_meta() -> bool:
+def test_android_only_browser_and_network_meta() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.keyword_platforms import (
         ANDROID_ONLY_KEYWORD_IDS,
@@ -39,10 +41,10 @@ def test_android_only_browser_and_network_meta() -> bool:
     reasons = [platform_mismatch_reason("ios", cat.get(kid)) for kid in ids]
     ok = not missing and all(r.startswith("Android 专有") for r in reasons)
     print("browser/network android-only 元数据:", "OK" if ok else f"FAIL {missing}")
-    return ok
+    assert ok
 
 
-def test_ios_combo_select_by_text() -> bool:
+def test_ios_combo_select_by_text() -> None:
     from autopilot.mobile.ios.picker import ios_combo_select
 
     combo = MagicMock()
@@ -57,10 +59,10 @@ def test_ios_combo_select_by_text() -> bool:
     opt.click.assert_called_once()
     ok = drv.find_elements.call_count == 1
     print("ios combo 按文本点选:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_ios_combo_select_by_index() -> bool:
+def test_ios_combo_select_by_index() -> None:
     from autopilot.mobile.ios.picker import ios_combo_select
 
     combo = MagicMock()
@@ -74,10 +76,9 @@ def test_ios_combo_select_by_index() -> bool:
 
     opts[1].click.assert_called_once()
     print("ios combo 按索引点选:", "OK")
-    return True
 
 
-def test_ios_reject_android_browser_keyword() -> bool:
+def test_ios_reject_android_browser_keyword() -> None:
     from autopilot.keywords.mobile.session import browser_open, _reject_ios_android_only
     from autopilot.keywords.registry import KeywordError
     from autopilot.keywords.context import ExecutionContext
@@ -103,20 +104,20 @@ def test_ios_reject_android_browser_keyword() -> bool:
     finally:
         sess_mod.get_manager = old
     print("iOS 拦截 mobile_browser_open:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_infra_parity_case_ids() -> bool:
+def test_infra_parity_case_ids() -> None:
     from tests.ios_parity_skeleton import infra_parity_case_ids, PARITY_CASES
 
     ids = infra_parity_case_ids()
     expected = {c["name"] for c in PARITY_CASES if "infra" in (c.get("tags") or [])}
     ok = set(ids) == expected and len(ids) == 3
     print("infra parity ids:", "OK" if ok else f"FAIL {ids}")
-    return ok
+    assert ok
 
 
-def test_parity_run_validate_only() -> bool:
+def test_parity_run_validate_only() -> None:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     script = os.path.join(root, "tools", "ios_parity_run.py")
     proc = subprocess.run(
@@ -131,20 +132,11 @@ def test_parity_run_validate_only() -> bool:
     print("ios_parity_run --validate-only:", "OK" if ok else f"FAIL rc={proc.returncode}")
     if not ok and proc.stderr:
         print(proc.stderr[:500])
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_android_only_browser_and_network_meta(),
-        test_ios_combo_select_by_text(),
-        test_ios_combo_select_by_index(),
-        test_ios_reject_android_browser_keyword(),
-        test_infra_parity_case_ids(),
-        test_parity_run_validate_only(),
-    ])
-    print("\n总结:", "OK" if ok else "FAIL")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

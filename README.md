@@ -146,6 +146,20 @@ python -m autopilot.runner --server http://127.0.0.1:8000 --token-env MC_RUNNER_
 
 **稳定性验证** — 提供移动端 Monkey 压测能力，适用于专用测试设备与实验环境。详见 [iOS Monkey](docs/setup/ios_monkey.md)。
 
+**工程化调试与诊断（引擎 / CLI / API 能力）** — 底层引擎与可复用组件提供步骤断点与单步调试控制器（`DebugController`：`step_over` / `continue` / `stop`）、Flaky 重试历史留痕（`attempts[]` / HTML 徽章）、Playwright 统一 Trace/Console/Network 采集（`AUTOPILOT_WEB_TRACE=1`）、多设备并行分片加速（`mode="shard"`），以及独立可用的命令面板、Git 状态与 `.tc.yaml` Diff 对话框和自动脱敏崩溃上报模块（按需集成调用，未默认挂载为 IDE 顶栏菜单入口）。
+
+---
+
+## 独立无头核心包（`autopilot-core`）与插件扩展
+
+- **无头执行核打包（给 Runner / Platform / CI 使用）**：
+  - 本地通过 `python tools/build_core_wheel.py --offline --smoke --outdir dist-core` 构建并冒烟不含 PyQt6 / Inspector 的轻量 `autopilot-core` wheel；推送 `core-v*` Tag（如 `git tag core-v0.1.0 && git push origin core-v0.1.0`）会自动触发 GitHub Actions 发布 GitHub Release（详见 [切包迁移指南](docs/architecture/CORE_PACKAGE_MIGRATION.md) 与 [pyproject.core.toml](pyproject.core.toml)）。
+  - 发布后直接通过 GitHub Releases 安装（无需注册 PyPI 账号）：
+    - 基础无头核：`pip install https://github.com/zhoujun94511/AutoPilot/releases/download/core-v0.1.0/autopilot_core-0.1.0-py3-none-any.whl`
+    - 叠加移动端/数据/Playwright：`pip install "autopilot-core[mobile,data,web_playwright] @ https://github.com/zhoujun94511/AutoPilot/releases/download/core-v0.1.0/autopilot_core-0.1.0-py3-none-any.whl"`（Playwright 需另行执行 `python -m playwright install chromium`；移动端需宿主机 `adb`/`go-ios` 或设置 `AUTOPILOT_RESOURCES_DIR`）。
+- **Python 自定义关键字插件**：
+  - 第三方/业务关键字包在 `pyproject.toml` 声明 `[project.entry-points."autopilot.keywords"]` 并通过 `register(registry)` 注册，执行 `pip install <插件包>` 后，IDE 与 Runner 会自动发现注册并在 IDE `Plugin` 分类下自动生成参数表单（单插件异常自动隔离）。
+
 ---
 
 ## 可选组件

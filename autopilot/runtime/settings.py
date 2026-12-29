@@ -268,18 +268,24 @@ def set_mobile_unicode_keyboard(enabled: bool) -> None:
     set_value("mobile_unicode_keyboard", bool(enabled))
 
 
-def ui_theme() -> str:
-    """界面主题偏好：system | light | dark。"""
-    from ..ui.theme import DEFAULT_THEME, normalize_stored_theme  # 延迟：theme 顶栏 import settings
+def _normalize_ui_theme_headless(theme: str | None) -> str:
+    try:
+        from ..ui.theme import normalize_stored_theme  # 延迟：theme 顶栏 import settings
 
-    value = str(load().get("ui_theme", DEFAULT_THEME) or DEFAULT_THEME).strip().lower()
-    return normalize_stored_theme(value)
+        return normalize_stored_theme(theme)
+    except ImportError:
+        val = (theme or "system").strip().lower()
+        return val if val in ("system", "light", "dark") else "system"
+
+
+def ui_theme() -> str:
+    """界面主题偏好：system | light | dark（无头 core 模式自动内联降级）。"""
+    value = str(load().get("ui_theme", "system") or "system").strip().lower()
+    return _normalize_ui_theme_headless(value)
 
 
 def set_ui_theme(theme: str) -> None:
-    from ..ui.theme import normalize_stored_theme  # 延迟：theme 顶栏 import settings
-
-    set_value("ui_theme", normalize_stored_theme(theme))
+    set_value("ui_theme", _normalize_ui_theme_headless(theme))
 
 
 def ios_backend_mode() -> str:
@@ -682,6 +688,7 @@ def _harden_path_permissions(path: str, *, is_dir: bool) -> None:
         if sys.platform != "win32":
             return
         import getpass
+        import subprocess
 
         from .subproc import run as run_hidden
 
@@ -692,15 +699,15 @@ def _harden_path_permissions(path: str, *, is_dir: bool) -> None:
         run_hidden(
             ["icacls", path, "/inheritance:r"],
             check=False,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         grant = f"{user}:(OI)(CI)(F)" if is_dir else f"{user}:(F)"
         run_hidden(
             ["icacls", path, "/grant:r", grant],
             check=False,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         pass
@@ -847,8 +854,15 @@ def _decrypt_mc_password(token: str) -> str:
         return ""
 
 
+def _use_os_keyring() -> bool:
+    """当设置了 AUTOPILOT_CONFIG_DIR（隔离配置目录/测试）时跳过全局 OS 钥匙串，避免污染宿主凭据。"""
+    return not bool((os.environ.get("AUTOPILOT_CONFIG_DIR") or "").strip())
+
+
 def _mc_keyring_get(user: str) -> str | None:
     """从 OS 钥匙串读密码；未安装 keyring 或失败时返回 None。"""
+    if not _use_os_keyring():
+        return None
     try:
         # noinspection PyPackageRequirements
         import keyring
@@ -865,6 +879,8 @@ def _mc_keyring_get(user: str) -> str | None:
 
 def _mc_keyring_store(user: str, password: str) -> bool:
     """写入或清除钥匙串；成功返回 True（调用方即可不再写文件密文）。"""
+    if not _use_os_keyring():
+        return False
     try:
         # noinspection PyPackageRequirements
         import keyring
@@ -889,6 +905,8 @@ _KR_SECRET_SERVICE = "AutoPilot.MC.Secrets"
 
 
 def _secret_keyring_get(kind: str) -> str | None:
+    if not _use_os_keyring():
+        return None
     try:
         # noinspection PyPackageRequirements
         import keyring
@@ -904,6 +922,8 @@ def _secret_keyring_get(kind: str) -> str | None:
 
 
 def _secret_keyring_store(kind: str, value: str) -> bool:
+    if not _use_os_keyring():
+        return False
     try:
         # noinspection PyPackageRequirements
         import keyring
@@ -1057,6 +1077,17 @@ def set_mc_refresh(token: str) -> bool:
     )
 
 
+mc_refresh_token = mc_refresh
+set_mc_refresh_token = set_mc_refresh
+
+
+def delete_mc_keyring_password(username: str) -> None:
+    """删除指定账号在 OS 钥匙串中的密码条目。"""
+    user = str(username or "").strip()
+    if user:
+        _mc_keyring_store(user, "")
+
+
 def mc_user_id() -> str:
     return str(load().get("mc_user_id", "") or "").strip()
 
@@ -1077,10 +1108,23 @@ def set_mc_user_profile(*, user_id: str = "", username: str = "", role: str = ""
 
 
 def clear_mc_session() -> None:
+    """仅清空会话令牌与缓存身份，保留已保存账号密码供重新登录复用。"""
     set_mc_jwt("")
     set_mc_refresh("")
     set_value("mc_user_id", "")
     set_value("mc_user_role", "")
+
+
+def clear_mc_credentials() -> None:
+    """显式登出/清除凭据：删除当前账号钥匙串、密码、会话令牌与组织/项目上下文。"""
+    cur_user = mc_username()
+    if cur_user:
+        _mc_keyring_store(cur_user, "")
+    _mc_keyring_store("default", "")
+    set_mc_password("")
+    clear_mc_session()
+    set_mc_org_id("")
+    set_mc_project_id("")
 
 
 def mc_is_logged_in() -> bool:
@@ -1150,6 +1194,36 @@ def rename_mc_bound_project(old_path: str, new_path: str) -> bool:
         bindings.pop(new_key, None)
     data["mc_project_bindings"] = bindings
     return save(data)
+
+
+@_serialized_update
+def rename_mc_project_caches(old_path: str, new_path: str) -> bool:
+    """工程根目录重命名后，迁移最近制品与应用构建 ID 缓存键。"""
+    old_key = _norm(os.path.abspath(old_path or ""))
+    old_norm = _norm(old_path or "")
+    new_key = _norm(os.path.abspath(new_path or ""))
+    if not old_key or not new_key or old_key == new_key:
+        return True
+    data = load()
+    changed = False
+    for setting_key in ("mc_project_last_artifacts", "mc_project_last_app_builds"):
+        raw = data.get(setting_key)
+        if not isinstance(raw, dict):
+            continue
+        mapping = dict(raw)
+        if old_key in mapping:
+            mapping[new_key] = mapping.pop(old_key)
+            data[setting_key] = mapping
+            changed = True
+        elif old_norm and old_norm in mapping:
+            mapping[new_key] = mapping.pop(old_norm)
+            data[setting_key] = mapping
+            changed = True
+        elif new_key in mapping:
+            mapping.pop(new_key, None)
+            data[setting_key] = mapping
+            changed = True
+    return save(data) if changed else True
 
 
 def mc_save_sync_prompt() -> bool:

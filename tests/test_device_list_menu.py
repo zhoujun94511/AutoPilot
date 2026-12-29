@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -24,7 +26,7 @@ def _app():
     return _APP
 
 
-def test_list_connected_devices() -> bool:
+def test_list_connected_devices() -> None:
     from autopilot.ui.device_list_menu import list_connected_devices
     got = list_connected_devices(["a1", ""], ["i1", "  "])
     ok = (len(got) == 2
@@ -32,10 +34,10 @@ def test_list_connected_devices() -> bool:
           and got[1].platform == "iOS" and got[1].udid == "i1"
           and got[0].label == "Android · a1")
     print("list_connected_devices:", "✅" if ok else "❌", got)
-    return ok
+    assert ok
 
 
-def test_is_current_inspect_target() -> bool:
+def test_is_current_inspect_target() -> None:
     from autopilot.ui.device_list_menu import (
         ConnectedDevice, is_current_inspect_target,
     )
@@ -52,10 +54,10 @@ def test_is_current_inspect_target() -> bool:
             inspect_udid="dev1") is False
     )
     print("is_current_inspect_target:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_build_menu_hub_actions() -> bool:
+def test_build_menu_hub_actions() -> None:
     """枢纽：子菜单含设检视/信息/镜像；无底部 Web/装包、无「连接检视设备」。"""
     from PyQt6.QtWidgets import QWidget
     from autopilot.ui.device_list_menu import (
@@ -109,10 +111,10 @@ def test_build_menu_hub_actions() -> bool:
           and seen["mirror"] in ("a1", "i1"))
     parent.close()
     print("枢纽菜单动作:", "✅" if ok else "❌", seen)
-    return ok
+    assert ok
 
 
-def test_top_menu_converged() -> bool:
+def test_top_menu_converged() -> None:
     """顶层「设备」菜单只保留 list + pkg_info，不重复挂 connect/info/install。"""
     from autopilot.ui.actions import ACTIONS_BY_ID, MENUS
     from autopilot.ui.main_window import MainWindow
@@ -151,10 +153,10 @@ def test_top_menu_converged() -> bool:
         win.close()
     ok = ok_menu and ok_registered and ok_slots and ok_chip and ok_hub
     print("顶层菜单收敛:", "✅" if ok else "❌", ids)
-    return ok
+    assert ok
 
 
-def test_set_inspect_from_list() -> bool:
+def test_set_inspect_from_list() -> None:
     from unittest.mock import MagicMock
     from autopilot.ui.main_window import MainWindow
     from autopilot.ui.device_list_menu import ConnectedDevice
@@ -171,10 +173,10 @@ def test_set_inspect_from_list() -> bool:
               and win.inspector.refresh.called)
         win.close()
     print("列表设为检视目标:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_start_mirror_from_list_skips_picker() -> bool:
+def test_start_mirror_from_list_skips_picker() -> None:
     """枢纽开镜像：写入目标并 request_start，before_start 不弹选。"""
     from unittest.mock import MagicMock
     from autopilot.ui.main_window import MainWindow
@@ -205,20 +207,11 @@ def test_start_mirror_from_list_skips_picker() -> bool:
               and getattr(win, "_mirror_from_hub", True) is False)
         win.close()
     print("列表开实时镜像:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_list_connected_devices(),
-        test_is_current_inspect_target(),
-        test_build_menu_hub_actions(),
-        test_top_menu_converged(),
-        test_set_inspect_from_list(),
-        test_start_mirror_from_list_skips_picker(),
-    ])
-    print("\n总结:", "✅ 已连接设备枢纽全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

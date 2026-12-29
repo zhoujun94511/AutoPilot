@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -39,15 +41,15 @@ def _ensure_qt():
 
 # ---- S1–S3：MirrorPanel 帧停滞看门狗 ----
 
-def test_stale_watchdog_constants() -> bool:
+def test_stale_watchdog_constants() -> None:
     """白盒：阈值与轮询间隔与实现一致。"""
     from autopilot.ui.widgets import mirror_panel as mp
     ok = mp._STALE_FRAME_SEC == 12.0 and mp._STALE_CHECK_MS == 4000
     print("S1 常量(12s/4s):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_stale_watchdog_fires_on_gap() -> bool:
+def test_stale_watchdog_fires_on_gap() -> None:
     """S1：超过停滞阈值且无近期帧 → 调用 video_fallback。"""
     _ensure_qt()
     from autopilot.ui.widgets.mirror_panel import MirrorPanel
@@ -67,10 +69,10 @@ def test_stale_watchdog_fires_on_gap() -> bool:
 
     ok = len(reasons) == 1 and "无新帧" in reasons[0]
     print("S1 停滞触发 fallback:", "✅" if ok else "❌", reasons)
-    return ok
+    assert ok
 
 
-def test_stale_watchdog_skips_when_recent_frame() -> bool:
+def test_stale_watchdog_skips_when_recent_frame() -> None:
     """S3：近期有帧 → 不触发 fallback。"""
     _ensure_qt()
     from autopilot.ui.widgets.mirror_panel import MirrorPanel
@@ -89,10 +91,10 @@ def test_stale_watchdog_skips_when_recent_frame() -> bool:
 
     ok = reasons == []
     print("S3 近期有帧不触发:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_stale_watchdog_skips_before_first_frame() -> bool:
+def test_stale_watchdog_skips_before_first_frame() -> None:
     """S2：首帧未到 → 看门狗不介入。"""
     _ensure_qt()
     from autopilot.ui.widgets.mirror_panel import MirrorPanel
@@ -109,10 +111,10 @@ def test_stale_watchdog_skips_before_first_frame() -> bool:
 
     ok = reasons == []
     print("S2 无首帧不触发:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_on_frame_refreshes_stale_clock() -> bool:
+def test_on_frame_refreshes_stale_clock() -> None:
     """S3：每帧刷新 _last_frame_at。"""
     _ensure_qt()
     from PyQt6.QtGui import QImage
@@ -126,10 +128,10 @@ def test_on_frame_refreshes_stale_clock() -> bool:
         p._on_frame(img)
     ok = p._last_frame_at == t0
     print("S3 _on_frame 刷新时钟:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_start_stop_stale_watch() -> bool:
+def test_start_stop_stale_watch() -> None:
     """S1：启动/停止镜像时看门狗随动。"""
     _ensure_qt()
     from autopilot.ui.widgets.mirror_panel import MirrorPanel, _STALE_CHECK_MS
@@ -141,12 +143,12 @@ def test_start_stop_stale_watch() -> bool:
     stopped = not p._stale_frame_timer.isActive()
     ok = running and stopped
     print("S1 看门狗启停:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 # ---- S4：AVF 管道 select 超时 ----
 
-def test_avf_select_uses_five_second_timeout() -> bool:
+def test_avf_select_uses_five_second_timeout() -> None:
     """S4：管道读前 select 超时=5s（避免永久阻塞）。"""
     import select as select_mod
     from pathlib import Path
@@ -188,10 +190,10 @@ def test_avf_select_uses_five_second_timeout() -> bool:
 
     ok = any(t == 5.0 for t in timeouts)
     print("S4 AVF select 5s 超时:", "✅" if ok else "❌", timeouts[:5])
-    return ok
+    assert ok
 
 
-def test_avf_stop_unblocks_stalled_reader() -> bool:
+def test_avf_stop_unblocks_stalled_reader() -> None:
     """S4：停滞管道上 stop() 能在数秒内结束线程（非永久阻塞）。"""
     from pathlib import Path
     from autopilot.inspector.stream.avf_source import AvfScreenSource
@@ -222,12 +224,12 @@ def test_avf_stop_unblocks_stalled_reader() -> bool:
 
     ok = elapsed < 8.0
     print("S4 AVF stop 不永久阻塞:", "✅" if ok else "❌", f"elapsed={elapsed:.2f}s")
-    return ok
+    assert ok
 
 
 # ---- S5：MJPEG HTTP 读超时 ----
 
-def test_mjpeg_httpx_read_timeout_configured() -> bool:
+def test_mjpeg_httpx_read_timeout_configured() -> None:
     """S5：MJPEG 流使用有限 read 超时，而非 timeout=None。"""
     from autopilot.inspector.stream.mjpeg_source import MjpegScreenSource
     import httpx
@@ -255,7 +257,7 @@ def test_mjpeg_httpx_read_timeout_configured() -> bool:
     t = captured.get("timeout")
     ok = isinstance(t, httpx.Timeout) and t.read == 10.0
     print("S5 MJPEG read=10s 超时:", "✅" if ok else "❌", t)
-    return ok
+    assert ok
 
 
 # ---- S6–S8：DeviceMixin 恢复策略 ----
@@ -284,7 +286,7 @@ def _make_device_mixin_stub(**kwargs):
     return obj
 
 
-def test_video_failed_avf_retries_helper() -> bool:
+def test_video_failed_avf_retries_helper() -> None:
     """S6：AVF 断流 → swap_video 重启 helper，递增重试计数。"""
     obj = _make_device_mixin_stub(avf_active=True, avf_retries=0)
     with patch("autopilot.mobile.ios_mirror.avf_helper_path", return_value="/x/ios-avf-capture"), \
@@ -297,10 +299,10 @@ def test_video_failed_avf_retries_helper() -> bool:
         and obj.mirror.swap_video.call_args[0][1].get("avf_capture") is True
     )
     print("S6 AVF 重启 helper:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_video_failed_mjpeg_reconnect() -> bool:
+def test_video_failed_mjpeg_reconnect() -> None:
     """S7：MJPEG 模式静默断流 → 重连 9100。"""
     obj = _make_device_mixin_stub(avf_active=False)
     obj._ios_session_alive = lambda: True
@@ -310,10 +312,10 @@ def test_video_failed_mjpeg_reconnect() -> bool:
     args = obj.mirror.swap_video.call_args[0]
     ok = ok and args[0] == "ios" and "mjpeg_url" in args[1]
     print("S7 MJPEG 重连:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_video_failed_mjpeg_skips_without_wda() -> bool:
+def test_video_failed_mjpeg_skips_without_wda() -> None:
     """S8：无 WDA 会话 → 不盲目重连 MJPEG。"""
     obj = _make_device_mixin_stub(avf_active=False)
     obj._ios_session_alive = lambda: False
@@ -321,10 +323,10 @@ def test_video_failed_mjpeg_skips_without_wda() -> bool:
     ok_ret = obj._on_mirror_video_failed("静默挂起")
     ok = ok_ret is False and not obj.mirror.swap_video.called
     print("S8 无 WDA 不重连:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_video_failed_avf_exhausted_hands_off_mjpeg() -> bool:
+def test_video_failed_avf_exhausted_hands_off_mjpeg() -> None:
     """S6 延伸：AVF 重试耗尽 → 回退 MJPEG（生产默认）。"""
     obj = _make_device_mixin_stub(avf_active=True, avf_retries=3)
     obj._handoff_to_mjpeg = MagicMock(return_value=True)
@@ -332,39 +334,11 @@ def test_video_failed_avf_exhausted_hands_off_mjpeg() -> bool:
         ok_ret = obj._on_mirror_video_failed("重试耗尽")
     ok = ok_ret is True and obj._handoff_to_mjpeg.called
     print("S6 AVF 耗尽回退 MJPEG:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    tests = [
-        test_stale_watchdog_constants,
-        test_stale_watchdog_fires_on_gap,
-        test_stale_watchdog_skips_when_recent_frame,
-        test_stale_watchdog_skips_before_first_frame,
-        test_on_frame_refreshes_stale_clock,
-        test_start_stop_stale_watch,
-        test_avf_select_uses_five_second_timeout,
-        test_avf_stop_unblocks_stalled_reader,
-        test_mjpeg_httpx_read_timeout_configured,
-        test_video_failed_avf_retries_helper,
-        test_video_failed_mjpeg_reconnect,
-        test_video_failed_mjpeg_skips_without_wda,
-        test_video_failed_avf_exhausted_hands_off_mjpeg,
-    ]
-    results = []
-    for fn in tests:
-        # noinspection PyBroadException
-        try:
-            results.append(fn())
-        except Exception as e:  # noqa: BLE001
-            import traceback
-            traceback.print_exc()
-            print(f"{fn.__name__}: ❌ 异常 {e}")
-            results.append(False)
-    ok = all(results)
-    print("\n总结:", f"{'✅ 镜像静默断流修复全绿' if ok else '❌ 存在失败'}",
-          f"({sum(results)}/{len(results)})")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

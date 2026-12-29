@@ -9,13 +9,13 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QCheckBox, QDialog, QFileDialog, QInputDialog, QMessageBox
 
 from ..mgmt_http_worker import MgmtHttpWorker
 from ...mgmt import (
     build_artifact_manifest,
     collect_logical_case_ids,
-    collect_logical_ids_from_project,
     ensure_user_session,
     list_runnable_entries,
     mgmt_error_message,
@@ -23,9 +23,11 @@ from ...mgmt import (
     write_logical_cases_as_drafts,
     zip_project_dir,
 )
+from ...mgmt.client import MgmtClientError
 from ...mgmt.runtime_contract import required_runtime_version, validate_artifact_runtime
 from ...mgmt.project_context import assert_project_membership, require_cached_project_id
 from ...mgmt.save_sync import (
+    apply_saved_revision,
     push_logical_case_update,
     save_sync_action_label,
     should_offer_save_sync,
@@ -37,6 +39,197 @@ if TYPE_CHECKING:
     _Base = MainWindow
 else:
     _Base = object
+
+_PROJECT_LAST_ARTIFACTS_KEY = "mc_project_last_artifacts"
+_PROJECT_LAST_APP_BUILDS_KEY = "mc_project_last_app_builds"
+
+
+def _norm_project_cache_key(project_dir: str) -> str:
+    raw = (project_dir or "").strip()
+    if not raw:
+        return ""
+    return os.path.normcase(os.path.abspath(raw))
+
+
+def _get_project_cached_id(setting_key: str, project_dir: str, *, unscoped_fallback_key: str = "") -> str:
+    key = _norm_project_cache_key(project_dir)
+    mapping = settings.get(setting_key)
+    if key:
+        if isinstance(mapping, dict):
+            return str(mapping.get(key) or "").strip()
+        return ""
+    if unscoped_fallback_key:
+        return str(settings.get(unscoped_fallback_key, "") or "").strip()
+    return ""
+
+
+def _set_project_cached_id(
+    setting_key: str,
+    project_dir: str,
+    value: str,
+    *,
+    unscoped_fallback_key: str = "",
+) -> None:
+    val = str(value or "").strip()
+    key = _norm_project_cache_key(project_dir)
+    if key:
+        raw_map = settings.get(setting_key)
+        mapping = dict(raw_map) if isinstance(raw_map, dict) else {}
+        if val:
+            mapping[key] = val
+        else:
+            mapping.pop(key, None)
+        settings.set_value(setting_key, mapping)
+    elif unscoped_fallback_key:
+        settings.set_value(unscoped_fallback_key, val)
+
+
+def _fetch_cached_artifact(client, artifact_id: str, *, project_id: str = "") -> dict:
+    """按 ID 精确校验历史制品（避免 list_artifacts(limit=100) 在 >100 制品项目上误报丢失）。"""
+    from urllib.parse import quote
+
+    aid = (artifact_id or "").strip()
+    if not aid:
+        raise ValueError("缓存的 artifact_id 已不存在，请勾选重新打包上传")
+    try:
+        if hasattr(client, "get_artifact"):
+            selected = client.get_artifact(aid)
+        elif hasattr(client, "_client") and hasattr(client, "_check"):
+            selected = client._check(
+                client._client.get(f"/api/v1/artifacts/{quote(aid, safe='')}")
+            )
+        else:
+            artifacts = client.list_artifacts(project_id=project_id, limit=100)
+            selected = next(
+                (item for item in artifacts if str(item.get("id") or "") == aid),
+                None,
+            )
+    except MgmtClientError as exc:
+        code = int(getattr(exc, "status_code", 0) or 0)
+        if code == 404 or "404" in str(exc) or "not found" in str(exc).lower():
+            raise ValueError("缓存的 artifact_id 已不存在，请勾选重新打包上传") from exc
+        raise ValueError(
+            f"缓存的 artifact_id 校验失败（{exc}），请勾选重新打包上传"
+        ) from exc
+    if not isinstance(selected, dict) or str(selected.get("id") or "").strip() != aid:
+        raise ValueError("缓存的 artifact_id 已不存在，请勾选重新打包上传")
+    req_pid = (project_id or "").strip()
+    if req_pid and "project_id" in selected:
+        art_pid = str(selected.get("project_id") or "").strip()
+        if art_pid != req_pid:
+            raise ValueError(
+                f"缓存的 artifact_id 不属于当前项目（{req_pid}），请勾选重新打包上传"
+            )
+    return selected
+
+
+def _extract_cached_manifest_entries(
+    cached_art: dict | None, local_entries: list[dict] | None = None
+) -> list[dict] | None:
+    """从缓存制品的 manifest_json 中提取可执行入口列表（优先 cases，兼容 entry_paths / case_index）。"""
+    if not isinstance(cached_art, dict):
+        return None
+    manifest = cached_art.get("manifest_json")
+    if not isinstance(manifest, dict):
+        return None
+    local_by_path = {
+        str(e.get("path") or "").strip(): dict(e)
+        for e in (local_entries or [])
+        if isinstance(e, dict) and str(e.get("path") or "").strip()
+    }
+    raw_cases = None
+    if "cases" in manifest and isinstance(manifest.get("cases"), list):
+        raw_cases = manifest["cases"]
+    elif "entry_paths" in manifest and isinstance(manifest.get("entry_paths"), list):
+        raw_cases = manifest["entry_paths"]
+    elif "case_index" in manifest and isinstance(manifest.get("case_index"), list):
+        raw_cases = manifest["case_index"]
+    if raw_cases is None:
+        return None
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw_cases:
+        if isinstance(item, dict):
+            path = str(item.get("path") or item.get("relative_path") or "").strip()
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            base = local_by_path.get(path) or {}
+            low = path.lower()
+            default_kind = (
+                "plan"
+                if low.endswith((".tp", ".tp.yaml", ".tp.yml"))
+                else "suite"
+                if low.endswith((".ts", ".ts.yaml", ".ts.yml"))
+                else "case"
+            )
+            out.append(
+                {
+                    "path": path,
+                    "kind": str(item.get("kind") or base.get("kind") or default_kind),
+                    "name": str(
+                        item.get("name")
+                        or item.get("title")
+                        or base.get("name")
+                        or os.path.basename(path)
+                    ),
+                }
+            )
+        elif isinstance(item, str):
+            path = item.strip()
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            if path in local_by_path:
+                out.append(dict(local_by_path[path]))
+            else:
+                low = path.lower()
+                kind = (
+                    "plan"
+                    if low.endswith((".tp", ".tp.yaml", ".tp.yml"))
+                    else "suite"
+                    if low.endswith((".ts", ".ts.yaml", ".ts.yml"))
+                    else "case"
+                )
+                out.append(
+                    {"path": path, "kind": kind, "name": os.path.basename(path)}
+                )
+    return out
+
+
+def _cached_artifact_entries_diverged(
+    project_dir: str,
+    local_entries: list[dict],
+    cached_art: dict | None,
+    cached_entries: list[dict] | None,
+) -> bool:
+    """判定本地工程入口或内容是否已与缓存制品偏离。"""
+    if not isinstance(cached_art, dict):
+        return False
+    if cached_entries is not None:
+        local_paths = {
+            str(e.get("path") or "").strip()
+            for e in (local_entries or [])
+            if isinstance(e, dict) and str(e.get("path") or "").strip()
+        }
+        cached_paths = {
+            str(e.get("path") or "").strip()
+            for e in cached_entries
+            if isinstance(e, dict) and str(e.get("path") or "").strip()
+        }
+        if local_paths != cached_paths:
+            return True
+    cached_sha = str(cached_art.get("sha256") or "").strip()
+    if cached_sha and project_dir and os.path.isdir(project_dir):
+        from ...mgmt.manifest import content_sha256
+
+        try:
+            if content_sha256(project_dir) != cached_sha:
+                return True
+        except OSError:
+            pass
+    return False
 
 
 class MgmtDeliveryMixin(_Base):
@@ -100,15 +293,48 @@ class MgmtDeliveryMixin(_Base):
         ):
             return
 
-        def _work():
+        from copy import deepcopy
 
+        sent = deepcopy(tc)
+
+        def _work():
             client, _ = ensure_user_session(require=True)
             try:
-                return push_logical_case_update(client, tc)
+                return push_logical_case_update(client, sent)
             finally:
                 client.close()
 
         def _ok(out) -> None:
+            if not isinstance(out, dict) or not apply_saved_revision(tc, sent, out):
+                QMessageBox.warning(self, "同步 Platform", "设计域已更新，本地文件已变化或缺少修订信息，请重新核对导入版本。")
+                return
+            for doc in getattr(self, "_open_docs", ()):
+                if doc.get("model") is tc:
+                    saved = doc.get("saved_model")
+                    if saved is not None:
+                        from ...model.testcase import ParamValue, Step, StepSet
+
+                        saved.logical_case_id = tc.logical_case_id
+                        saved.revision_id = tc.revision_id
+                        saved.import_content_sha256 = tc.import_content_sha256
+                        if "expected_results" in out:
+                            saved.expected_results = list(tc.expected_results)
+                        for shell in getattr(saved, "shells", ()) or ():
+                            pending = list(shell.steps)
+                            while pending:
+                                node = pending.pop()
+                                if isinstance(node, StepSet):
+                                    pending.extend(node.children)
+                                elif isinstance(node, Step) and node.keyword_id == "intent_act":
+                                    params = {p.param_id: p for p in node.params}
+                                    linked = params.get("logical_case_id")
+                                    if linked and linked.value != sent.logical_case_id:
+                                        continue
+                                    if "revision_id" in params:
+                                        params["revision_id"].value = tc.revision_id
+                                    else:
+                                        node.params.append(ParamValue("revision_id", tc.revision_id))
+                    break
             lid = str(getattr(tc, "logical_case_id", "") or "").strip()
             title = str(out.get("title") or tc.name or "").strip() if isinstance(out, dict) else ""
             self.console.log(
@@ -179,31 +405,38 @@ class MgmtDeliveryMixin(_Base):
         return True
 
     def _mgmt_busy_http(self) -> bool:
-        w = getattr(self, "_mgmt_http_worker", None)
-        return bool(w is not None and w.isRunning())
+        return getattr(self, "_mgmt_http_worker", None) is not None
 
-    def _mgmt_run_http(self, *, title: str, work, on_ok) -> None:
+    def _mgmt_run_http(self, *, title: str, work, on_ok, resource_path: str = "") -> None:
         """后台执行网络/打 zip；回调在 UI 线程。"""
 
         if self._mgmt_busy_http():
             QMessageBox.information(self, title, "已有管理台上传/提交进行中，请稍候。")
             return
         self.console.log(f"{title}：进行中…", "管理台")
-        worker = MgmtHttpWorker(work, self)
+        worker = MgmtHttpWorker(work, self, resource_path=resource_path)
         self._mgmt_http_worker = worker
+        payload = None
 
-        def _done(result) -> None:
-            if isinstance(result, BaseException):
+        def _capture(result) -> None:
+            nonlocal payload
+            payload = result
 
-                QMessageBox.warning(self, title, mgmt_error_message(result))
-                return
+        def _finish() -> None:
+            self._mgmt_http_worker = None
+            worker.deleteLater()
             try:
-                on_ok(result)
+                if isinstance(payload, BaseException):
+                    QMessageBox.warning(self, title, mgmt_error_message(payload))
+                    return
+                on_ok(payload)
             except Exception as exc:  # noqa: BLE001
-
                 QMessageBox.warning(self, title, mgmt_error_message(exc))
+            finally:
+                QTimer.singleShot(0, self._drain_run_status_sync)
 
-        worker.done.connect(_done)
+        worker.done.connect(_capture)
+        worker.finished.connect(_finish)
         worker.start()
 
     @staticmethod
@@ -213,31 +446,42 @@ class MgmtDeliveryMixin(_Base):
         _ = name  # 历史参数；不再用于静默建项
         assert_project_membership(client, project_id)
 
+    def _authoring_release_approval(self, project_dir: str):
+        from datetime import datetime, timezone
+        from ...authoring.gate import ReleaseApproval, pending_drafts
+
+        try:
+            pending = pending_drafts(project_dir)
+        except OSError as exc:
+            QMessageBox.warning(self, "读取工程失败", str(exc))
+            return False, None
+        if not pending:
+            return True, None
+        names = "\n".join(pending)
+        confirm = QMessageBox.question(
+            self, "确认交付未验证草稿",
+            f"以下草稿的当前版本尚未通过本机验证：\n{names}\n\n"
+            "可按 F5 重新验证。仍要将这些版本随本次工程交付吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return False, None
+        actor = settings.mc_user_id() or settings.mc_username()
+        if not actor:
+            QMessageBox.warning(self, "确认交付", "请先登录管理台以记录此次人工确认。")
+            return False, None
+        return True, ReleaseApproval(actor, datetime.now(timezone.utc).isoformat(), pending)
+
     def mgmt_upload_project(self) -> None:
         if not self._mgmt_require_user_session(purpose="上传工程制品"):
             return
         proj = self._mgmt_require_project()
         if not proj:
             return
-        # 链路 3 门禁：会话驱动编写已逐步验证的草稿直接放行；未验证的必须人工同意。
-        # 这里刻意不做硬拦截——机器判不了「AI 写的用例是否符合预期」，只有人能担这个责。
-        from ...authoring.gate import project_upload_blocked_reason  # 延迟：仅上传门禁
-
-        blocked = project_upload_blocked_reason(proj)
-        if blocked:
-
-            ans = QMessageBox.question(
-                self,
-                "上传工程",
-                f"{blocked}\n\n"
-                "这些草稿还没在本机跑通过，是否符合预期只能由你确认。\n"
-                "建议先本地运行（F5）验证，确认无误后再上传。\n\n"
-                "仍要继续上传吗？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
+        proceed, approval = self._authoring_release_approval(proj)
+        if not proceed:
+            return
         pid = self._mgmt_require_project_id(title="上传工程")
         if not pid:
             return
@@ -262,6 +506,7 @@ class MgmtDeliveryMixin(_Base):
                     project_id=pid,
                     required_runtime_version=runtime_pin,
                     skipped=skipped,
+                    authoring_approval=approval,
                 )
                 self._mgmt_ensure_project_space(client, pid, name=basename)
                 art = client.upload_artifact(
@@ -271,8 +516,9 @@ class MgmtDeliveryMixin(_Base):
                     project_id=pid,
                 )
                 # 尽力回写：制品发布 → PUBLISHED
-                ids = collect_logical_ids_from_project(proj)
-                sync_ok, sync_fail = patch_automation_status(client, ids, "PUBLISHED")
+                revisions = {row["logical_case_id"]: row.get("revision_id", "") for row in local_man["case_index"] if row.get("logical_case_id")}
+                ids = list(revisions)
+                sync_ok, sync_fail = patch_automation_status(client, ids, "PUBLISHED", revisions=revisions)
                 if isinstance(art, dict):
                     art = dict(art)
                     art["_status_sync"] = {"ok": sync_ok, "failed": sync_fail, "total": len(ids)}
@@ -301,10 +547,7 @@ class MgmtDeliveryMixin(_Base):
                     "管理台",
                 )
             readiness = (art.get("_intent_readiness") if isinstance(art, dict) else None) or {}
-            if readiness.get("missing_binding_case_ids") or (
-                int(readiness.get("logical_case_count") or 0) > 0
-                and int(readiness.get("binding_file_count") or 0) == 0
-            ):
+            if readiness.get("incomplete_binding_case_ids"):
                 hint = str(readiness.get("hint") or "Intent 用例 Binding 未齐").strip()
                 self.console.log(f"⚠ {hint}", "管理台")
             extra = ""
@@ -332,9 +575,9 @@ class MgmtDeliveryMixin(_Base):
                 "上传工程",
                 f"上传成功\nartifact_id={aid}\nmanifest={mstatus or 'n/a'}{extra}",
             )
-            settings.set_value("mc_last_artifact_id", aid)
+            _set_project_cached_id(_PROJECT_LAST_ARTIFACTS_KEY, proj, aid)
 
-        self._mgmt_run_http(title="上传工程", work=_work, on_ok=_ok)
+        self._mgmt_run_http(title="上传工程", work=_work, on_ok=_ok, resource_path=proj)
 
     def mgmt_import_logical_cases(self) -> None:
         """从 Platform 导出 APPROVED 逻辑用例 → 工程目录草稿 .tc.yaml。"""
@@ -367,7 +610,7 @@ class MgmtDeliveryMixin(_Base):
 
                 ids = collect_logical_case_ids(cases)
                 sync_ok, sync_fail = patch_automation_status(
-                    client, ids, "INTENT_READY"
+                    client, ids, "INTENT_READY", revisions={str(row.get("logical_case_id") or row.get("id")): row.get("revision_id", "") for row in cases}
                 )
                 return {
                     "count": len(paths),
@@ -414,7 +657,7 @@ class MgmtDeliveryMixin(_Base):
             )
             _ = settings
 
-        self._mgmt_run_http(title="导入逻辑用例", work=_work, on_ok=_ok)
+        self._mgmt_run_http(title="导入逻辑用例", work=_work, on_ok=_ok, resource_path=proj)
 
     def mgmt_review_failed_intents(self) -> None:
         """人只审失败：展示最近一次运行中 binding_hit=failed 的意图步。"""
@@ -530,9 +773,14 @@ class MgmtDeliveryMixin(_Base):
                 "上传应用资源",
                 "上传成功\n" + "\n".join(bits),
             )
-            settings.set_value("mc_last_app_build_id", bid)
+            _set_project_cached_id(
+                _PROJECT_LAST_APP_BUILDS_KEY,
+                proj,
+                bid,
+                unscoped_fallback_key="mc_last_app_build_id",
+            )
 
-        self._mgmt_run_http(title="上传应用资源", work=_work, on_ok=_ok)
+        self._mgmt_run_http(title="上传应用资源", work=_work, on_ok=_ok, resource_path=path)
 
     def mgmt_enqueue_approved_cases(self) -> None:
         """导入、打包并通过设计域 enqueue-job 提交 APPROVED 逻辑用例。"""
@@ -577,8 +825,8 @@ class MgmtDeliveryMixin(_Base):
                 self,
                 default_name=f"approved-{os.path.basename(proj)}",
                 default_project_id=pid,
-                default_app_build_id=str(
-                    settings.get("mc_last_app_build_id", "") or ""
+                default_app_build_id=_get_project_cached_id(
+                    _PROJECT_LAST_APP_BUILDS_KEY, proj
                 ),
                 app_builds=list((payload or {}).get("app_builds") or []),
                 devices=list((payload or {}).get("devices") or []),
@@ -594,6 +842,10 @@ class MgmtDeliveryMixin(_Base):
                 QMessageBox.warning(self, "逻辑用例一键入队", mgmt_error_message(exc))
                 return
 
+            proceed, approval = self._authoring_release_approval(proj)
+            if not proceed:
+                return
+
             def _work():
                 client, _ = ensure_user_session(require=True)
                 try:
@@ -604,13 +856,24 @@ class MgmtDeliveryMixin(_Base):
                         project_id=pid,
                         subdir="imported_logical",
                     )
+                    from pathlib import Path
+                    from ...mgmt.case_trace import logical_case_id_from_path
+
+                    # One-click execution targets the drafts imported in this operation.
+                    entries = {
+                        logical_case_id_from_path(str(path)): path.relative_to(Path(proj)).as_posix()
+                        for path in paths
+                    }
                     logical_case_ids = collect_logical_case_ids(approved)
+                    if set(logical_case_ids) != set(entries):
+                        raise ValueError("导入文件与批准用例不一致，请重新导入后提交")
                     skipped: list[str] = []
                     data = zip_project_dir(
                         proj,
                         project_id=pid,
                         required_runtime_version=runtime_pin,
                         skipped=skipped,
+                        authoring_approval=approval,
                     )
                     self._mgmt_ensure_project_space(client, pid, name=vals["name"])
                     art = client.upload_artifact(
@@ -625,6 +888,7 @@ class MgmtDeliveryMixin(_Base):
                         "project_id": pid,
                         "artifact_id": artifact_id,
                         "logical_case_ids": logical_case_ids,
+                        "entry_paths_by_case": entries,
                         "platform": vals["platform"],
                         "device_udids": vals["device_udids"],
                         "preferred_runner_id": vals["preferred_runner_id"],
@@ -637,7 +901,11 @@ class MgmtDeliveryMixin(_Base):
                         "webhook_url": vals.get("webhook_url") or "",
                     }
                     job = client.enqueue_approved_cases_job(body)
-                    settings.set_value("mc_last_artifact_id", artifact_id)
+                    _set_project_cached_id(_PROJECT_LAST_ARTIFACTS_KEY, proj, artifact_id)
+                    if vals.get("app_build_id"):
+                        _set_project_cached_id(
+                            _PROJECT_LAST_APP_BUILDS_KEY, proj, vals["app_build_id"]
+                        )
                     return {
                         "job": job,
                         "artifact_id": artifact_id,
@@ -680,9 +948,9 @@ class MgmtDeliveryMixin(_Base):
                     detail += "\n\n⚠ " + "\n⚠ ".join(warns)
                 QMessageBox.information(self, "逻辑用例一键入队", detail)
 
-            self._mgmt_run_http(title="逻辑用例一键入队", work=_work, on_ok=_ok)
+            self._mgmt_run_http(title="逻辑用例一键入队", work=_work, on_ok=_ok, resource_path=proj)
 
-        self._mgmt_run_http(title="加载已通过逻辑用例", work=_fetch, on_ok=_after_fetch)
+        self._mgmt_run_http(title="加载已通过逻辑用例", work=_fetch, on_ok=_after_fetch, resource_path=proj)
 
     def mgmt_submit_remote_job(self) -> None:
         if not self._mgmt_require_user_session(purpose="提交远程批跑"):
@@ -703,21 +971,45 @@ class MgmtDeliveryMixin(_Base):
             local_entries = list_runnable_entries(proj)
         except (OSError, UnicodeError, ValueError, TypeError, KeyError, RuntimeError):
             local_entries = []
+        cached_artifact_id = _get_project_cached_id(
+            _PROJECT_LAST_ARTIFACTS_KEY, proj
+        )
 
         def _fetch():
             try:
                 client, _ = ensure_user_session(require=True)
                 try:
                     app_builds = client.list_app_builds(project_id=pid) or []
-                    if not app_builds and pid:
-                        app_builds = client.list_app_builds() or []
                     devices = client.list_devices() or []
-                    return {"app_builds": app_builds, "devices": devices, "warn": ""}
+                    cached_art = None
+                    if cached_artifact_id:
+                        # noinspection PyBroadException
+                        try:
+                            art = _fetch_cached_artifact(
+                                client, cached_artifact_id, project_id=pid
+                            )
+                            validate_artifact_runtime(
+                                art, required_runtime_version(client)
+                            )
+                            cached_art = art
+                        except Exception:  # noqa: BLE001
+                            cached_art = None
+                    return {
+                        "app_builds": app_builds,
+                        "devices": devices,
+                        "cached_art": cached_art,
+                        "warn": "",
+                    }
                 finally:
                     client.close()
             except Exception as exc:  # noqa: BLE001
 
-                return {"app_builds": [], "devices": [], "warn": mgmt_error_message(exc)}
+                return {
+                    "app_builds": [],
+                    "devices": [],
+                    "cached_art": None,
+                    "warn": mgmt_error_message(exc),
+                }
 
         def _after_fetch(payload) -> None:
             warn = str((payload or {}).get("warn") or "")
@@ -725,15 +1017,45 @@ class MgmtDeliveryMixin(_Base):
                 self.console.log(f"拉取应用资源/设备列表失败，仍可手填: {warn}", "管理台")
             app_builds = list((payload or {}).get("app_builds") or [])
             devices = list((payload or {}).get("devices") or [])
+            cached_art = (payload or {}).get("cached_art")
+            cached_manifest_entries = _extract_cached_manifest_entries(
+                cached_art, local_entries
+            )
+            diverged = _cached_artifact_entries_diverged(
+                proj, local_entries, cached_art, cached_manifest_entries
+            )
+            dialog_entries = (
+                cached_manifest_entries
+                if (cached_manifest_entries is not None and not diverged)
+                else local_entries
+            )
             dlg = MgmtSubmitJobDialog(
                 self,
                 default_name=os.path.basename(proj),
                 default_project_id=pid,
-                default_app_build_id=str(settings.get("mc_last_app_build_id", "") or ""),
+                default_app_build_id=_get_project_cached_id(
+                    _PROJECT_LAST_APP_BUILDS_KEY, proj
+                ),
                 app_builds=app_builds,
                 devices=devices,
-                entries=local_entries,
+                entries=dialog_entries,
             )
+            if diverged:
+                dlg.reupload.setChecked(True)
+                self.console.log(
+                    "检测到本地工程与上次上传制品不一致，已自动勾选「先重新打包上传工程」",
+                    "管理台",
+                    "WARNING",
+                )
+            if cached_manifest_entries is not None and diverged:
+                def _on_reupload_toggled(checked: bool) -> None:
+                    dlg._entries = list(
+                        local_entries if checked else cached_manifest_entries
+                    )
+                    dlg._fill_entries()
+
+                # noinspection PyUnresolvedReferences
+                dlg.reupload.toggled.connect(_on_reupload_toggled)
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return
             try:
@@ -743,18 +1065,26 @@ class MgmtDeliveryMixin(_Base):
                 QMessageBox.warning(self, "提交远程批跑", mgmt_error_message(exc))
                 return
 
+            artifact_id = _get_project_cached_id(_PROJECT_LAST_ARTIFACTS_KEY, proj)
+            approval = None
+            if vals["reupload"] or not artifact_id:
+                proceed, approval = self._authoring_release_approval(proj)
+                if not proceed:
+                    return
+
             def _work():
                 client, _ = ensure_user_session(require=True)
                 try:
                     runtime_pin = required_runtime_version(client)
-                    artifact_id = str(settings.get("mc_last_artifact_id", "") or "")
+                    job_artifact_id = artifact_id
                     skipped: list[str] = []
-                    if vals["reupload"] or not artifact_id:
+                    if vals["reupload"] or not job_artifact_id:
                         data = zip_project_dir(
                             proj,
                             project_id=vals["project_id"] or pid,
                             required_runtime_version=runtime_pin,
                             skipped=skipped,
+                            authoring_approval=approval,
                         )
                         self._mgmt_ensure_project_space(
                             client, vals["project_id"], name=vals["name"]
@@ -765,31 +1095,24 @@ class MgmtDeliveryMixin(_Base):
                             name=vals["name"],
                             project_id=vals["project_id"],
                         )
-                        artifact_id = str(art.get("id") or "")
-                        settings.set_value("mc_last_artifact_id", artifact_id)
-                    elif vals["project_id"]:
-                        self._mgmt_ensure_project_space(
-                            client, vals["project_id"], name=vals["name"]
+                        job_artifact_id = str(art.get("id") or "")
+                        _set_project_cached_id(
+                            _PROJECT_LAST_ARTIFACTS_KEY, proj, job_artifact_id
                         )
-                        artifacts = client.list_artifacts(
-                            project_id=vals["project_id"], limit=100
-                        )
-                        selected = next(
-                            (
-                                item
-                                for item in artifacts
-                                if str(item.get("id") or "") == artifact_id
-                            ),
-                            None,
-                        )
-                        if selected is None:
-                            raise ValueError(
-                                "缓存的 artifact_id 已不存在，请勾选重新打包上传"
+                    else:
+                        if vals["project_id"]:
+                            self._mgmt_ensure_project_space(
+                                client, vals["project_id"], name=vals["name"]
                             )
+                        selected = _fetch_cached_artifact(
+                            client,
+                            job_artifact_id,
+                            project_id=vals["project_id"] or "",
+                        )
                         validate_artifact_runtime(selected, runtime_pin)
                     body = {
                         "name": vals["name"],
-                        "artifact_id": artifact_id,
+                        "artifact_id": job_artifact_id,
                         "platform": vals["platform"],
                         "device_udids": vals["device_udids"],
                         "preferred_runner_id": vals["preferred_runner_id"],
@@ -804,13 +1127,15 @@ class MgmtDeliveryMixin(_Base):
                         body["webhook_url"] = vals["webhook_url"]
                     if vals.get("app_build_id"):
                         body["app_build_id"] = vals["app_build_id"]
-                        settings.set_value("mc_last_app_build_id", vals["app_build_id"])
+                        _set_project_cached_id(
+                            _PROJECT_LAST_APP_BUILDS_KEY, proj, vals["app_build_id"]
+                        )
                     if vals.get("entry_paths"):
                         body["entry_paths"] = list(vals["entry_paths"])
                     job = client.create_job(body)
                     return {
                         "job": job,
-                        "artifact_id": artifact_id,
+                        "artifact_id": job_artifact_id,
                         "vals": vals,
                         "pack_skipped": list(skipped),
                     }
@@ -820,7 +1145,7 @@ class MgmtDeliveryMixin(_Base):
             def _ok(result) -> None:
                 self._mgmt_refresh_session_ui()
                 job = result.get("job") or {}
-                artifact_id = result.get("artifact_id") or ""
+                res_artifact_id = result.get("artifact_id") or ""
                 vals_ok = result.get("vals") or {}
                 jid = job.get("id", "")
                 app_note = (
@@ -829,7 +1154,7 @@ class MgmtDeliveryMixin(_Base):
                     else ""
                 )
                 self.console.log(
-                    f"已提交远程任务 {jid}（artifact={artifact_id}{app_note}）", "管理台"
+                    f"已提交远程任务 {jid}（artifact={res_artifact_id}{app_note}）", "管理台"
                 )
                 from autopilot.mgmt.pack import skipped_large_file_warnings
 
@@ -850,6 +1175,6 @@ class MgmtDeliveryMixin(_Base):
                     f"{extra}",
                 )
 
-            self._mgmt_run_http(title="远程批跑", work=_work, on_ok=_ok)
+            self._mgmt_run_http(title="远程批跑", work=_work, on_ok=_ok, resource_path=proj)
 
-        self._mgmt_run_http(title="加载批跑选项", work=_fetch, on_ok=_after_fetch)
+        self._mgmt_run_http(title="加载批跑选项", work=_fetch, on_ok=_after_fetch, resource_path=proj)

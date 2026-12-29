@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from autopilot.intent.bindings import (
+    intent_signature,
     confirm_step_binding,
     load_binding,
     rollback_step_binding,
@@ -109,6 +110,7 @@ def test_runtime_rollback_on_provisional_cache_fail(tmp_path, monkeypatch):
         "lc-rb",
         "s1",
         platform="android",
+        signature=intent_signature('assert', 'x', "", '', 'ui'),
         keyword_id="mobile_verify_element_existed",
         params={"locator": "xpath:://*[@text='OLD']", "timeout": "100"},
         provisional=False,
@@ -118,6 +120,7 @@ def test_runtime_rollback_on_provisional_cache_fail(tmp_path, monkeypatch):
         "lc-rb",
         "s1",
         platform="android",
+        signature=intent_signature('assert', 'x', "", '', 'ui'),
         keyword_id="mobile_verify_element_existed",
         params={"locator": "xpath:://*[@text='BAD']", "timeout": "100"},
         provisional=True,

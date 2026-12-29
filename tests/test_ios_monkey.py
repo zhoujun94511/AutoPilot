@@ -5,6 +5,8 @@ import sys
 import tempfile
 import random
 
+import pytest
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 try:
@@ -256,12 +258,13 @@ def test_render_monkey_report():
 def test_goios_syslog_cmd():
     from autopilot.mobile.ios.monkey.device_logs import goios_backend
 
-    if not goios_backend.available():
-        return
-    cmd = goios_backend.syslog_cmd("UDID1")
+    from unittest.mock import patch
+
+    with patch.object(goios_backend, "resolve_go_ios", return_value="ios"):
+        cmd = goios_backend.syslog_cmd("UDID1")
+        ocmd = goios_backend.ostrace_cmd("UDID1", process="MyApp", match="com.test")
     assert "syslog" in cmd
     assert "UDID1" in cmd
-    ocmd = goios_backend.ostrace_cmd("UDID1", process="MyApp", match="com.test")
     assert "ostrace" in ocmd
     assert "--process=MyApp" in ocmd
 
@@ -355,26 +358,9 @@ def test_log_collection_options():
     assert opt.enabled is False
 
 
+def main() -> int:
+    return int(pytest.main([__file__]))
+
+
 if __name__ == "__main__":
-    test_clamp_steps()
-    test_clamp_duration()
-    test_preset_safe()
-    test_should_refresh_source()
-    test_throttle_jitter()
-    test_parse_elements_and_blacklist()
-    test_resolve_bundle_from_ctx()
-    test_build_config_duration()
-    test_preset_safe_no_dead_actions()
-    test_stuck_tracker()
-    test_engine_minimal_run()
-    test_param_visible_monkey_android()
-    test_param_visible_monkey_ios()
-    test_ios_monkey_run_helpers()
-    test_crash_diff()
-    test_render_monkey_report()
-    test_goios_syslog_cmd()
-    test_report_registry()
-    test_ios_device_lease()
-    test_assign_ports_for_udid()
-    test_log_collection_options()
-    print("test_ios_monkey: all passed")
+    raise SystemExit(main())

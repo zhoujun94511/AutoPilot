@@ -124,10 +124,10 @@ def test_verification_missing_sets_pending_verify_evidence():
     )
     _ = _intent_sr
     # 无 logical_case_id 时不会写 evidence；造一个带 source 的用例需文件。
-    # 这里直接测 _has_missing_verification 升级路径：有 steps 后 evidence 覆盖。
-    from autopilot.report.result_json import _has_missing_verification
+    # 这里直接测 has_missing_verification 升级路径：有 steps 后 evidence 覆盖。
+    from autopilot.report.result_json import has_missing_verification
 
-    assert _has_missing_verification(
+    assert has_missing_verification(
         [
             {
                 "intent_id": "s1",

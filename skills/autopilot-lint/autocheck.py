@@ -79,6 +79,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from typing import cast
 
 # noinspection PyBroadException
@@ -120,17 +121,71 @@ XML_GLOB = os.path.join(ROOT, "autopilot", "metadata", "keyword_defs", "*.xml")
 PY_BUILTINS = {"type", "id", "format", "input", "str", "list", "dict", "set",
                "bytes", "filter", "map", "object", "len", "min", "max"}
 
+# 双仓字节同步目录/文件：默认禁止自动改写（除非显式 --fix-synced），防止破坏 check_dual_repo_contract.py
+DUAL_REPO_SYNCED_PREFIXES: tuple[str, ...] = (
+    "autopilot/engine/",
+    "autopilot/intent/",
+    "autopilot/keywords/http/",
+    "autopilot/keywords/web/",
+    "autopilot/report/",
+)
+DUAL_REPO_SYNCED_FILES: frozenset[str] = frozenset({
+    "autopilot/keywords/__init__.py",
+    "autopilot/keywords/context.py",
+    "autopilot/keywords/registry.py",
+    "autopilot/keywords/data/ssh.py",
+    "autopilot/keywords/mobile/appium_server.py",
+    "autopilot/mgmt/client.py",
+    "autopilot/mgmt/client_ops_generated.py",
+    "autopilot/mgmt/auth_api.py",
+    "autopilot/mgmt/binding_coverage.py",
+    "autopilot/mgmt/logical_import.py",
+    "autopilot/mgmt/openapi_import.py",
+    "autopilot/mgmt/status_sync.py",
+    "autopilot/inspector/tree.py",
+    "autopilot/mobile/ios_ports.py",
+    "autopilot/model/testcase.py",
+    "autopilot/model/serializer.py",
+    "autopilot/runtime/job_platforms.py",
+    "autopilot/runtime/http_ssl.py",
+    "autopilot/runtime/paths.py",
+    "autopilot/runtime/port_allocator.py",
+    "autopilot/runtime/device_runtime.py",
+    "autopilot/runtime/device_session.py",
+    "autopilot/runtime/device_pool.py",
+    "autopilot/runtime/job_log.py",
+    "autopilot/runtime/env_file.py",
+    "autopilot/runtime/safe_zip.py",
+    "autopilot/metadata/keyword_defs/http.xml",
+    "autopilot/metadata/keyword_defs/intent.xml",
+    "autopilot/metadata/keyword_defs/public.xml",
+})
+
+
+def _is_dual_repo_synced_path(path: str, *, root: str | None = None) -> bool:
+    base = root or ROOT
+    try:
+        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(base)).replace("\\", "/")
+    except ValueError:
+        rel = path.replace("\\", "/")
+    if rel in DUAL_REPO_SYNCED_FILES:
+        return True
+    return any(rel.startswith(prefix) for prefix in DUAL_REPO_SYNCED_PREFIXES)
+
 
 # ---------------------------------------------------------------- auto-fixes
-def fix_xml_empty_tags() -> int:
+def fix_xml_empty_tags(*, check_only: bool = False, fix_synced: bool = False) -> int:
     n = 0
     for p in glob.glob(XML_GLOB):
+        if not fix_synced and _is_dual_repo_synced_path(p):
+            continue
         s = open(p, encoding="utf-8").read()
         new = s
         for _ in range(3):  # 处理嵌套空标签
             new = re.sub(r"<(\w+)>\s*</\1>", r"<\1/>", new)
         if new != s:
-            open(p, "w", encoding="utf-8").write(new)
+            if not check_only:
+                open(p, "w", encoding="utf-8").write(new)
             n += 1
     return n
 
@@ -173,11 +228,17 @@ def _insert_broad_except_noinspection(lines: list[str]) -> list[str]:
     return res
 
 
-def fix_unused_ctx_and_except() -> int:
+def fix_unused_ctx_and_except(*, check_only: bool = False, fix_synced: bool = False) -> int:
     changed_files = 0
     # 源码：ctx→_ctx + broad-except；测试目录：仅 broad-except（ctx 改名不适用于测试）
     for p in glob.glob(SRC_GLOB, recursive=True) + glob.glob(TEST_GLOB):
-        is_src = p.replace("\\", "/").startswith("autopilot/")
+        if not fix_synced and _is_dual_repo_synced_path(p):
+            continue
+        try:
+            rel = os.path.relpath(os.path.abspath(p), os.path.abspath(ROOT)).replace("\\", "/")
+        except ValueError:
+            rel = p.replace("\\", "/")
+        is_src = rel.startswith("autopilot/")
         s = open(p, encoding="utf-8").read()
         try:
             tree = ast.parse(s)
@@ -198,7 +259,8 @@ def fix_unused_ctx_and_except() -> int:
         lines = _insert_broad_except_noinspection(lines)
         new = "\n".join(lines)
         if new != s:
-            open(p, "w", encoding="utf-8").write(new)
+            if not check_only:
+                open(p, "w", encoding="utf-8").write(new)
             changed_files += 1
     return changed_files
 
@@ -210,10 +272,12 @@ def _prev_nonblank(lines: list[str], i: int) -> int:
     return j
 
 
-def fix_signal_emit_noinspection() -> int:
+def fix_signal_emit_noinspection(*, check_only: bool = False, fix_synced: bool = False) -> int:
     """给「自定义 pyqtSignal 的 .emit( / .connect(」就近补 noinspection（PyCharm 解析不出动态 signal）。"""
     changed = 0
     for p in glob.glob(SRC_GLOB, recursive=True):
+        if not fix_synced and _is_dual_repo_synced_path(p):
+            continue
         s = open(p, encoding="utf-8").read()
         names = set(re.findall(r"^\s*(\w+)\s*=\s*pyqtSignal\(", s, re.M))
         if not names:
@@ -237,7 +301,8 @@ def fix_signal_emit_noinspection() -> int:
                 indent = ln[: len(ln) - len(ln.lstrip())]
                 res.append(indent + "# noinspection PyUnresolvedReferences")
             res.append(ln)
-        open(p, "w", encoding="utf-8").write("\n".join(res))
+        if not check_only:
+            open(p, "w", encoding="utf-8").write("\n".join(res))
         changed += 1
     return changed
 
@@ -634,7 +699,7 @@ TEST_SUITES = ["smoke", "test_roundtrip", "test_web", "test_http", "test_datadri
                "test_ios_parity_diff", "test_android_parity"]
 
 
-def _test_command(py: str, path: str) -> list[str]:
+def _test_command(py: str, path: str, report: str | None = None) -> list[str]:
     """脚本型测试走 main；只有 pytest 函数/夹具的模块必须交给 pytest。"""
     with open(path, encoding="utf-8-sig") as source:
         tree = ast.parse(source.read(), filename=path)
@@ -646,8 +711,31 @@ def _test_command(py: str, path: str) -> list[str]:
                   if isinstance(part, ast.Constant) and isinstance(part.value, str)}
         if "__name__" in names and "__main__" in values:
             harness = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_test_suite.py")
-            return [py, "-u", harness, path]
-    return [py, "-u", "-m", "pytest", "-p", "no:xonsh", "-q", path]
+            command = [py, "-u", harness, path]
+            if report and any(isinstance(call, ast.Call) and ast.unparse(call.func) == "pytest.main"
+                              for call in ast.walk(tree)):
+                command.extend(["--pytest-report", report])
+            return command
+    command = [py, "-u", "-m", "pytest", "-p", "no:xonsh", "-q", path]
+    if report:
+        command.extend(["--junitxml", report])
+    return command
+
+
+def _pytest_suite_result(report: str, rc: int) -> str:
+    """整套跳过可以返回 0（执行时跳过）或 5（收集时跳过）。空套仍算失败。"""
+    if rc not in (0, 5):
+        return "FAIL"
+    try:
+        cases = ET.parse(report).findall(".//testcase")
+    except (ET.ParseError, OSError):
+        return "FAIL"
+    if not cases or any(case.find("failure") is not None or case.find("error") is not None
+                        for case in cases):
+        return "FAIL"
+    if all(case.find("skipped") is not None for case in cases):
+        return "SKIP"
+    return "PASS" if rc == 0 else "FAIL"
 
 
 def _stop_test_process(proc: subprocess.Popen) -> None:
@@ -712,9 +800,11 @@ def run_tests(timeout: float | None = None, heartbeat: float = 15,
         timed_out = False
         started = time.monotonic()
         log_path = os.path.join(run_dir, t + ".log")
+        report_path = os.path.join(run_dir, t + ".xml")
+        command = []
         proc: subprocess.Popen | None = None
         try:
-            command = _test_command(py, path)
+            command = _test_command(py, path, report_path)
             group_options = (
                 {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
                 if os.name == "nt" else {"start_new_session": True}
@@ -751,9 +841,17 @@ def run_tests(timeout: float | None = None, heartbeat: float = 15,
         except (OSError, SyntaxError) as exc:
             print(f"  启动失败：{t}：{exc}", flush=True)
         elapsed = time.monotonic() - started
-        if rc == 0 and not timed_out:
+        outcome = "PASS" if rc == 0 else "FAIL"
+        if report_path in command:
+            outcome = _pytest_suite_result(report_path, rc)
+        if timed_out:
+            outcome = "FAIL"
+        if outcome == "PASS":
             p += 1
             print(f"  PASS: {t}（{elapsed:.1f}s）", flush=True)
+        elif outcome == "SKIP":
+            skipped += 1
+            print(f"  SKIP: {t}（全部跳过，{elapsed:.1f}s）报告：{report_path}", flush=True)
         else:
             f += 1
             reason = f"超时 {suite_timeout:g}s，已结束测试进程" if timed_out else f"退出码 {rc}"
@@ -786,6 +884,10 @@ def report_ui_theme_violations() -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true",
+                    help="只读模式：仅执行检查与报告，不向磁盘写入自动修复")
+    ap.add_argument("--fix-synced", action="store_true",
+                    help="允许自动修复改写双仓字节同步目录/文件（默认跳过以保护双仓契约）")
     ap.add_argument("--no-test", action="store_true",
                     help="跳过测试套（仅静态检查/自修，适合 UI 批量改动后快速验收）")
     ap.add_argument("--test-timeout", type=float, default=None,
@@ -802,11 +904,14 @@ def main() -> int:
                 ap.error(f"测试套不存在或名称无效：{name}")
 
     print("=== AutoPilot 自检/自修 ===")
-    xml = fix_xml_empty_tags()
-    cf = fix_unused_ctx_and_except()
-    sf = fix_signal_emit_noinspection()
-    print(f"[自动修复] XML 折叠文件 {xml} 个；源码(ctx/_ctx + broad-except) 改动 {cf} 个文件；"
-          f"signal.emit/connect 抑制补全 {sf} 个文件")
+    if args.check:
+        print("[自动修复] --check 只读模式：跳过磁盘写入")
+    else:
+        xml = fix_xml_empty_tags(check_only=False, fix_synced=args.fix_synced)
+        cf = fix_unused_ctx_and_except(check_only=False, fix_synced=args.fix_synced)
+        sf = fix_signal_emit_noinspection(check_only=False, fix_synced=args.fix_synced)
+        print(f"[自动修复] XML 折叠文件 {xml} 个；源码(ctx/_ctx + broad-except) 改动 {cf} 个文件；"
+              f"signal.emit/connect 抑制补全 {sf} 个文件")
 
     dup_kw = report_duplicate_keyword_ids()
     if dup_kw:
@@ -894,6 +999,31 @@ def main() -> int:
     else:
         print("[设备容错审计] 通过")
 
+    static_audit_bad: list[str] = []
+    static_audit_py = os.path.join(ROOT, "tools", "static_audit.py")
+    if os.path.isfile(static_audit_py):
+        sa_proc = subprocess.run(
+            [_venv_python(ROOT), static_audit_py, "--strict", "--skip-dual-repo", "--json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if sa_proc.returncode != 0:
+            try:
+                import json as _json
+                sa_data = _json.loads(sa_proc.stdout or "{}")
+                for cat in sa_data.get("strict_categories", []):
+                    for item in sa_data.get("findings", {}).get(cat, []):
+                        static_audit_bad.append(f"[{cat}] {item}")
+            except Exception:
+                static_audit_bad.append((sa_proc.stdout or sa_proc.stderr or "static_audit failed").strip())
+            print(f"[静态架构审计] {len(static_audit_bad)} 处 STRICT 违规（必须修）:")
+            print("\n".join(static_audit_bad[:30]))
+        else:
+            print("[静态架构审计] 通过 (STRICT 0)")
+
     if not args.no_test:
         suites = (list(dict.fromkeys(args.test_suites))
                   if args.test_suites else discover_test_suites())
@@ -912,7 +1042,7 @@ def main() -> int:
         if f:
             return 1
     # 未用导入 / 无法解析的相对导入 / ruff 真错 / 重复关键字 id / 平台元数据 / parity → 硬失败
-    if unused or bad_imp or dup_kw or android_only or ios_only or parity_bad or parity_diff_bad or theme_violations or device_violations or (ruff_ok and ruff_hits):
+    if unused or bad_imp or dup_kw or android_only or ios_only or parity_bad or parity_diff_bad or theme_violations or device_violations or static_audit_bad or (ruff_ok and ruff_hits):
         return 1
     print("=== 自检完成 ===")
     return 0

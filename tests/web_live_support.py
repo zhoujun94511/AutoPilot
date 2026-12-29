@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from autopilot.keywords.context import ExecutionContext
-from autopilot.keywords.web import browser as br_mod
 from autopilot.keywords.web.driver import get_manager
 from autopilot.model.mapfile import Locator
 
@@ -39,17 +38,8 @@ def http_origin():
         yield f"http://127.0.0.1:{port}"
     finally:
         server.shutdown()
-
-
-def open_live_ctx(http_origin: str, engine: str) -> ExecutionContext:
-    assert SUITE.is_file()
-    ctx = ExecutionContext()
-    ctx.set_var("__web_engine__", engine)
-    mgr = get_manager(ctx)
-    assert mgr.engine == engine
-    mgr.open("", "headless")
-    br_mod.browser_locate(ctx, url=f"{http_origin}/web_pw_suite.html")
-    return ctx
+        t.join()
+        server.server_close()
 
 
 def driver(ctx: ExecutionContext):

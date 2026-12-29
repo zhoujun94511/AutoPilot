@@ -24,7 +24,14 @@ class _Help:
 
 
 def _patch_help(monkeypatch, text: str) -> None:
+    import importlib.metadata
+
     ib.pmd3_forward_device_flag.cache_clear()
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda _pkg: (_ for _ in ()).throw(importlib.metadata.PackageNotFoundError(_pkg)),
+    )
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: _Help(text))
 
 
@@ -43,7 +50,14 @@ def test_forward_falls_back_to_udid_on_legacy(monkeypatch):
 
 
 def test_forward_flag_defaults_to_serial_when_help_unavailable(monkeypatch):
+    import importlib.metadata
+
     ib.pmd3_forward_device_flag.cache_clear()
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda _pkg: (_ for _ in ()).throw(importlib.metadata.PackageNotFoundError(_pkg)),
+    )
 
     def boom(*_a, **_kw):
         raise OSError("no interpreter")

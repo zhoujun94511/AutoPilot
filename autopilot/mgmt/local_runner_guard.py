@@ -87,7 +87,7 @@ def start_runner_prompt(
             scenario=SCENARIO_START_MULTI,
             title=TITLE_START,
             text=(
-                f"当前正在{kind}设备 {uid}。\n\n"
+                f"当前设备正在用于{kind}。\n\n"
                 "启动本机 Runner 后该机将进入组织设备池，"
                 "远程批跑会抢走检视/镜像会话。\n"
                 "本机还有其他设备，建议先把这台从上报中摘除。"
@@ -101,7 +101,7 @@ def start_runner_prompt(
         scenario=SCENARIO_START_SINGLE,
         title=TITLE_START,
         text=(
-            f"当前正在{kind}设备 {uid}。\n\n"
+            f"当前设备正在用于{kind}。\n\n"
             "本机只有这一台。启动 Runner 后它会进入组织设备池，"
             "远程批跑会抢走检视/镜像。确定仍要启动？"
         ),
@@ -128,7 +128,7 @@ def open_inspect_prompt(
         scenario=SCENARIO_OPEN_INSPECT,
         title=f"{label}与本机 Runner",
         text=(
-            f"本机 Runner 已在上报设备 {uid}。\n\n"
+            "本机 Runner 正在上报所选设备。\n\n"
             f"对该机开启{label}时，远程批跑可能抢走 WDA/会话。\n"
             "建议先把它从 Runner 上报中摘除。"
         ),

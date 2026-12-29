@@ -1,9 +1,12 @@
 """iOS 27 HEVC 版本闸、帧封装与开流取消（不打开真机）。"""
 
+import pytest
+
 import asyncio
 import os
 import sys
 import threading
+from types import ModuleType
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -19,7 +22,7 @@ from autopilot.mobile.ios_hevc import (
 from autopilot.mobile import ios_mirror as im
 
 
-def test_ios27_gate() -> bool:
+def test_ios27_gate() -> None:
     ok = (
         parse_ios_version("27.0") == (27, 0, 0)
         and hevc_supported_ios("27.0")
@@ -29,10 +32,10 @@ def test_ios27_gate() -> bool:
         and not hevc_supported_ios("")
     )
     print("HEVC 版本闸:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_env_disables_hevc() -> bool:
+def test_env_disables_hevc() -> None:
     old = os.environ.get("IOS_HEVC")
     try:
         os.environ["IOS_HEVC"] = "0"
@@ -43,7 +46,7 @@ def test_env_disables_hevc() -> bool:
         forced = not im.can_try_hevc_mirror("mjpeg", "windows", "27.0")
         ok = off and on and mac and forced
         print("HEVC 开关:", "OK" if ok else "FAIL")
-        return ok
+        assert ok
     finally:
         if old is None:
             os.environ.pop("IOS_HEVC", None)
@@ -51,7 +54,7 @@ def test_env_disables_hevc() -> bool:
             os.environ["IOS_HEVC"] = old
 
 
-def test_access_unit_framing() -> bool:
+def test_access_unit_framing() -> None:
     nal = bytes((40 << 1, 1, 2, 3))
     unit = HevcAccessUnit(
         keyframe=True,
@@ -65,10 +68,10 @@ def test_access_unit_framing() -> bool:
     annex = annexb_access_unit(unit)
     ok = packet[4] == 2 and annex.startswith(b"\x00\x00\x00\x01") and annex.count(b"\x00\x00\x00\x01") == 4
     print("HEVC 帧封装:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_await_until_stopped_cancels() -> bool:
+def test_await_until_stopped_cancels() -> None:
     async def slow() -> str:
         await asyncio.sleep(30)
         return "late"
@@ -87,10 +90,10 @@ def test_await_until_stopped_cancels() -> bool:
 
     ok = asyncio.run(main_async()) is None
     print("HEVC 取消等待:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_stop_before_start_refuses() -> bool:
+def test_stop_before_start_refuses() -> None:
     stream = IosHevcStream("abc")
     stream.stop()
     refused = False
@@ -100,49 +103,25 @@ def test_stop_before_start_refuses() -> bool:
         refused = "已取消" in str(exc)
     ok = refused and not stream.thread_alive()
     print("HEVC 停止后拒绝再开:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def _install_fake_tunnel(tunnel_cls: type) -> callable:
-    import sys
-    import types
-
-    names = (
-        "pymobiledevice3.remote.core_device",
-        "pymobiledevice3.remote.core_device.screen_stream",
-        "pymobiledevice3.remote.core_device.display_service",
-        "pymobiledevice3.remote.userspace_tunnel",
-    )
-    previous = {name: sys.modules.get(name) for name in names}
-
-    def ensure(name: str):
-        module = sys.modules.get(name)
-        if module is None:
-            module = types.ModuleType(name)
-            sys.modules[name] = module
-        return module
-
-    screen = ensure("pymobiledevice3.remote.core_device.screen_stream")
+def _install_fake_tunnel(tunnel_cls, monkeypatch):
+    # Always install fresh module objects, including when the real decoder is already imported.
+    screen = ModuleType("pymobiledevice3.remote.core_device.screen_stream")
     screen.depacketize_hevc = lambda *_a, **_k: None
     screen.hevc_codec_string_from_sps = lambda *_a, **_k: ""
     screen.hevc_decoder_configuration_record = lambda *_a, **_k: b""
     screen.open_media_receiver = lambda *_a, **_k: (None, None)
-    display = ensure("pymobiledevice3.remote.core_device.display_service")
+    display = ModuleType("pymobiledevice3.remote.core_device.display_service")
     display.DisplayService = object
-    users = ensure("pymobiledevice3.remote.userspace_tunnel")
+    users = ModuleType("pymobiledevice3.remote.userspace_tunnel")
     users.UserspaceRsdTunnel = tunnel_cls
-
-    def restore() -> None:
-        for name, module in previous.items():
-            if module is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
-
-    return restore
+    for module in (screen, display, users):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
 
 
-def test_stop_during_open_closes_tunnel() -> bool:
+def test_stop_during_open_closes_tunnel(monkeypatch) -> None:
     closed: list[str] = []
     opened = threading.Event()
 
@@ -160,7 +139,7 @@ def test_stop_during_open_closes_tunnel() -> bool:
         async def aclose(self) -> None:
             closed.append(self.serial)
 
-    restore = _install_fake_tunnel(_Tunnel)
+    _install_fake_tunnel(_Tunnel, monkeypatch)
     stream = IosHevcStream("deadbeef")
     errors: list[str] = []
 
@@ -170,30 +149,19 @@ def test_stop_during_open_closes_tunnel() -> bool:
         except RuntimeError as exc:
             errors.append(str(exc))
 
+    worker = threading.Thread(target=_run_start)
+    worker.start()
     try:
-        worker = threading.Thread(target=_run_start)
-        worker.start()
-        if not opened.wait(2):
-            stream.stop()
-            worker.join(timeout=6)
-            print("HEVC 开流中取消会 aclose: FAIL 未进入 aopen", errors, closed)
-            return False
-        stream.stop()
-        worker.join(timeout=3)
-        ok = (
-            not worker.is_alive()
-            and bool(errors)
-            and "已取消" in errors[0]
-            and closed == ["deadbeef"]
-            and not stream.thread_alive()
-        )
+        assert opened.wait(2), "取消测试未进入 aopen"
     finally:
-        restore()
-    print("HEVC 开流中取消会 aclose:", "OK" if ok else "FAIL", errors, closed)
-    return ok
+        stream.stop()
+        worker.join(timeout=6)
+    assert not worker.is_alive() and not stream.thread_alive()
+    assert len(errors) == 1 and "已取消" in errors[0]
+    assert closed == ["deadbeef"]
 
 
-def test_stop_closes_tunnel_socket_while_thread_blocks() -> bool:
+def test_stop_closes_tunnel_socket_while_thread_blocks() -> None:
     import socket
 
     left, right = socket.socketpair()
@@ -226,22 +194,12 @@ def test_stop_closes_tunnel_socket_while_thread_blocks() -> bool:
     stream.stop()
     ok = released.is_set() and not worker.is_alive() and not stream.thread_alive()
     print("HEVC stop 关闭隧道套接字:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def main() -> None:
-    results = [
-        test_ios27_gate(),
-        test_env_disables_hevc(),
-        test_access_unit_framing(),
-        test_await_until_stopped_cancels(),
-        test_stop_before_start_refuses(),
-        test_stop_during_open_closes_tunnel(),
-        test_stop_closes_tunnel_socket_while_thread_blocks(),
-    ]
-    if not all(results):
-        raise SystemExit(1)
+def main() -> int:
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

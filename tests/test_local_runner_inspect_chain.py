@@ -227,7 +227,7 @@ def _inspect_host(
         def _quit_web_driver(self, _ctx):
             return None
 
-        def _stop_our_appium(self):
+        def _stop_our_appium(self, _port=None):
             return None
 
     return _InspectHost()
@@ -481,11 +481,21 @@ def test_chain_device_gone_releases_exclude(
 ):
     monkeypatch.setenv("MC_RUNNER_STATE_DIR", str(tmp_path / "runner"))
     from autopilot.runner.device_policy import add_exclude_udids, load_device_policy
+    from autopilot.ui.main_window.device import DeviceMixin
 
     add_exclude_udids("ide-in-6", {"AND-1"})
     h = _inspect_host(runner_id="ide-in-6")
+    monkeypatch.setattr(h, "_watch_device_gone", DeviceMixin._watch_device_gone.__get__(h))
     h._inspect_chosen = True
     h._on_devices_changed([], [])
+    assert h._inspect_chosen is True
+    assert load_device_policy("ide-in-6").exclude_udids == {"AND-1"}
+
+    timer = h._gone_timers["inspect"]
+    assert timer.isActive()
+    timer.stop()
+    timer.timeout.emit()
+
     assert h._inspect_chosen is False
     assert load_device_policy("ide-in-6").exclude_udids == set()
 
@@ -535,8 +545,10 @@ def test_chain_static_entries_call_confirm():
         root, "autopilot", "ui", "main_window", "mgmt_runner_web.py"
     )
     device_py = os.path.join(root, "autopilot", "ui", "main_window", "device.py")
-    start = open(runner_web, encoding="utf-8").read()
-    device = open(device_py, encoding="utf-8").read()
+    with open(runner_web, encoding="utf-8") as stream:
+        start = stream.read()
+    with open(device_py, encoding="utf-8") as stream:
+        device = stream.read()
     start_fn = start[start.find("def mgmt_start_local_runner") :]
     start_fn = start_fn[: start_fn.find("\n    def ")]
     commit_fn = device[device.find("def _commit_mobile_target") :]

@@ -461,16 +461,24 @@ def _replay_navigation_steps(
     platform: str = "",
     checkpoints: dict[int, str] | None = None,
     check_trace: list[dict[str, Any]] | None = None,
+    secret_map: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
     """从入口重放，并在已确认的导航边逐层校验页面语义。"""
     if not any(s.keyword_id in ENTRY_KEYWORD_IDS for s in steps):
         return False, "最终路径没有可重放入口，无法恢复确定起点"
     expected_by_step = checkpoints or {}
+    smap = secret_map or {}
     for index, step in enumerate(steps, start=1):
+        exec_step = GeneratedStep(
+            keyword_id=step.keyword_id,
+            params=restore_step_params(step.params, smap) if smap else dict(step.params),
+            comment=step.comment,
+        )
         try:
-            run_step(step, ctx)
+            run_step(exec_step, ctx)
         except AuthoringError as exc:
-            return False, f"第 {index} 步 {step.keyword_id} 重放失败：{exc}"
+            err = mask_text(str(exc), smap) if smap else str(exc)
+            return False, f"第 {index} 步 {step.keyword_id} 重放失败：{err}"
         expected_sig = expected_by_step.get(index)
         if not expected_sig:
             continue
@@ -527,15 +535,26 @@ def _preflight_locator_step(
     ctx: Any,
     platform: str,
     expected_page_sig: str,
+    secret_map: dict[str, str] | None = None,
 ) -> tuple[bool, str, str]:
     """执行前短重试 live tree；区分页面漂移与控件消失。"""
     if platform not in ("android", "ios", "web"):
         return True, "", expected_page_sig
     if step.keyword_id not in _PREFLIGHT_LOCATOR_KEYWORDS:
         return True, "", expected_page_sig
-    locator = _step_locator(step)
+    check_step = (
+        GeneratedStep(
+            keyword_id=step.keyword_id,
+            params=restore_step_params(step.params, secret_map),
+            comment=step.comment,
+        )
+        if secret_map
+        else step
+    )
+    locator = _step_locator(check_step)
     if not locator:
         return False, "Safety Net：控件动作缺少 locator", expected_page_sig
+    display_locator = mask_text(locator, secret_map) if secret_map else locator
     retry_count = _bounded_env_int(
         "AUTOPILOT_AUTHORING_PREFLIGHT_DRIFT_RETRIES",
         2,
@@ -557,14 +576,14 @@ def _preflight_locator_step(
                 if locator in _ambiguous_page_locators(live_text):
                     return (
                         False,
-                        f"Safety Net locator_ambiguous：定位符 {locator} "
+                        f"Safety Net locator_ambiguous：定位符 {display_locator} "
                         "在当前 live tree 命中多个控件，拒绝执行",
                         live_sig,
                     )
                 return True, "", live_sig
             return (
                 False,
-                f"Safety Net locator_missing：当前 live tree 已找不到 locator {locator}",
+                f"Safety Net locator_missing：当前 live tree 已找不到 locator {display_locator}",
                 live_sig,
             )
     return (
@@ -635,6 +654,8 @@ def run_session_authoring(
     executor: StepExecutor | None = None,
     on_progress: ProgressFn | None = None,
     cancel_event: Any = None,
+    dry_run: bool = False,
+    try_page: bool = False,
 ) -> AuthoringDraft:
     """正式主路径：驱动会话完成 NL 目标，返回已验证可执行的传统步骤草稿。"""
     nl = (request.natural_language or "").strip()
@@ -647,12 +668,21 @@ def run_session_authoring(
         raise AuthoringError("请先连接设备或打开检视器，再开始 AI 编写")
 
     max_steps = clamp_max_steps(request.max_steps)
-    max_turns = turns_for_steps(max_steps, request.max_turns)
+    max_turns = (
+        max(1, min(int(request.max_turns or 1), 4))
+        if try_page
+        else turns_for_steps(max_steps, request.max_turns)
+    )
     catalog = build_keyword_catalog(platform)
     if not catalog:
         raise AuthoringError(f"平台 {platform} 无可用关键字白名单")
 
-    run_step = executor or execute_keyword_step
+    def _noop_executor(_step: GeneratedStep, _ctx: Any) -> None:
+        return None
+
+    run_step: StepExecutor = (
+        executor if executor is not None else (_noop_executor if dry_run else execute_keyword_step)
+    )
     hints = parse_nl_hints(nl)
     raw_inputs = tuple(request.input_texts or hints.input_texts)
     secret_map = collect_secret_map(nl, raw_inputs)
@@ -680,7 +710,7 @@ def run_session_authoring(
     repeat_watch = RepeatWatch()
     repeat_stopped = False
     trace = AuthoringTrace(
-        title=title,
+        title=mask_text(title, secret_map),
         platform=platform,
         natural_language=prompt_nl,
     )
@@ -699,24 +729,35 @@ def run_session_authoring(
             mode="session",
             session_verified=False,
             goal_completed=False,
+            secret_map=dict(secret_map),
         )
 
-    boot = _bootstrap_start_step(request, platform)
+    boot = None if (try_page or dry_run) else _bootstrap_start_step(request, platform)
     if boot is not None:
         _progress(f"执行入口：{boot.keyword_id}")
         try:
-            run_step(boot, ctx)
+            boot_exec = GeneratedStep(
+                keyword_id=boot.keyword_id,
+                params=restore_step_params(boot.params, secret_map) if secret_map else dict(boot.params),
+                comment=boot.comment,
+            )
+            if secret_map and boot.params:
+                boot.params = {
+                    str(k): mask_text("" if v is None else str(v), secret_map)
+                    for k, v in boot.params.items()
+                }
+            run_step(boot_exec, ctx)
             recorded.append(boot)
             history.append(mask_history_row(boot.to_dict(), secret_map))
         except AuthoringError as exc:
-            warnings.append(f"入口步失败，改由模型规划：{exc}")
+            warnings.append(f"入口步失败，改由模型规划：{mask_text(str(exc), secret_map)}")
 
     nav_ledger = (
         NavigationLedger(
-            build_navigation_plan(nl, platform=platform),
+            build_navigation_plan(prompt_nl, platform=platform),
             initial_steps=recorded,
         )
-        if platform in ("android", "ios", "web")
+        if platform in ("android", "ios", "web") and not try_page and not dry_run
         else None
     )
 
@@ -784,11 +825,22 @@ def run_session_authoring(
                         "连续两回合未采到可交互控件。"
                         "可设置 AUTOPILOT_AUTHORING_VISION_FALLBACK=1 启用视觉兜底"
                     )
-                vis_text, vis_count, vis_notes = enrich_empty_page_via_vision(
-                    ctx=ctx,
-                    platform=platform,
-                    natural_language=nl,
-                )
+                if llm_calls < max_llm_calls:
+                    vis_text, vis_count, vis_notes = enrich_empty_page_via_vision(
+                        ctx=ctx,
+                        platform=platform,
+                        natural_language=prompt_nl,
+                    )
+                    if vision_fallback_enabled() and (
+                        vis_count > 0
+                        or (
+                            vis_notes
+                            and not any("未启用" in n or "不可用" in n for n in vis_notes)
+                        )
+                    ):
+                        llm_calls += 1
+                else:
+                    vis_text, vis_count, vis_notes = "[]", 0, []
                 warnings.extend(vis_notes)
                 if vis_count > 0:
                     el_text = vis_text
@@ -804,15 +856,26 @@ def run_session_authoring(
             page_locators = set()
             page_sig = "empty"
             turn_rec.page_sig = page_sig
-            warnings.append(f"第 {turn} 回合采页：{exc}")
+            warnings.append(f"第 {turn} 回合采页：{mask_text(str(exc), secret_map)}")
             tip = "" if platform == "http" else _empty_page_guidance(0, "[]")
             if tip:
                 warnings.append(f"第 {turn} 回合：{tip}")
-                vis_text, vis_count, vis_notes = enrich_empty_page_via_vision(
-                    ctx=ctx,
-                    platform=platform,
-                    natural_language=nl,
-                )
+                if llm_calls < max_llm_calls:
+                    vis_text, vis_count, vis_notes = enrich_empty_page_via_vision(
+                        ctx=ctx,
+                        platform=platform,
+                        natural_language=prompt_nl,
+                    )
+                    if vision_fallback_enabled() and (
+                        vis_count > 0
+                        or (
+                            vis_notes
+                            and not any("未启用" in n or "不可用" in n for n in vis_notes)
+                        )
+                    ):
+                        llm_calls += 1
+                else:
+                    vis_text, vis_count, vis_notes = "[]", 0, []
                 warnings.extend(vis_notes)
                 if vis_count > 0:
                     observation_valid = True
@@ -876,7 +939,7 @@ def run_session_authoring(
         prompt = build_agent_turn_prompt(
             natural_language=prompt_nl,
             platform=platform,
-            elements_text=el_text,
+            elements_text=mask_text(el_text, secret_map),
             keyword_catalog=catalog,
             history=[mask_history_row(row, secret_map) for row in history],
             package_name=request.package_name,
@@ -913,7 +976,7 @@ def run_session_authoring(
                 str(data["navigation"].get("strategy") or "").strip()
             )
         turn_rec.done = done
-        turn_rec.notes = str(data.get("notes") or "").strip()
+        turn_rec.notes = mask_text(str(data.get("notes") or "").strip(), secret_map)
         # 只在模型宣告完成时采纳标题，避免中途「下一步描述」覆盖用例名
         if done and data.get("title"):
             title = str(data.get("title") or title).strip() or title
@@ -942,21 +1005,39 @@ def run_session_authoring(
             step_roles[id(step)] = role_for_step_data(
                 data, index, step, turn_done=done
             )
-        # 两阶段定位：HTTP 观察的是响应而不是控件，跳过 locator 解析
+        # 两阶段定位：HTTP 观察的是响应而不是控件，跳过 locator 解析；页摘要先遮罩敏感值
+        masked_el_text = mask_text(el_text, secret_map)
         if platform == "http":
             locate_notes = []
         else:
             draft.steps, locate_notes = resolve_planned_locators(
                 draft.steps,
-                el_text,
-                page_locators=page_locators,
+                masked_el_text,
+                page_locators=_page_locators(masked_el_text) | page_locators,
                 chat=chat,
+                allow_deep_think=None if llm_calls < max_llm_calls else False,
             )
+            if any(str(n).startswith("深度定位") for n in locate_notes):
+                llm_calls += 1
+        if secret_map:
+            for s in draft.steps:
+                if s.params:
+                    s.params = {
+                        str(k): mask_text("" if v is None else str(v), secret_map)
+                        for k, v in s.params.items()
+                    }
+                if s.comment:
+                    s.comment = mask_text(s.comment, secret_map)
         warnings.extend(locate_notes)
+        effective_page_locators = (
+            (_page_locators(masked_el_text) | {mask_text(loc, secret_map) for loc in page_locators} | page_locators)
+            if secret_map
+            else page_locators
+        )
         planned, skipped, notes = _filter_planned_steps(
             draft.steps,
             recorded=recorded,
-            page_locators=page_locators,
+            page_locators=effective_page_locators,
             natural_language=nl,
             locator_cache=loc_cache,
             page_sig=page_sig,
@@ -1108,6 +1189,7 @@ def run_session_authoring(
                         platform=platform,
                         checkpoints=nav_ledger.replay_frame_checkpoints(),
                         check_trace=target_replay_checks,
+                        secret_map=secret_map,
                     )
                 trace.replay = {
                     "required": True,
@@ -1133,6 +1215,7 @@ def run_session_authoring(
                 ctx=ctx,
                 platform=platform,
                 expected_page_sig=page_sig,
+                secret_map=secret_map,
             )
             if not preflight_ok:
                 turn_failed = True
@@ -1174,11 +1257,26 @@ def run_session_authoring(
                 goal_completed = False
                 turn_failed = True
                 break
-            masked_step_dict = step.to_dict()
             if secret_map:
-                step.params = restore_step_params(step.params, secret_map)
+                if step.params:
+                    step.params = {
+                        str(k): mask_text("" if v is None else str(v), secret_map)
+                        for k, v in step.params.items()
+                    }
+                if step.comment:
+                    step.comment = mask_text(step.comment, secret_map)
+            masked_step_dict = step.to_dict()
+            exec_step = GeneratedStep(
+                keyword_id=step.keyword_id,
+                params=(
+                    restore_step_params(step.params, secret_map)
+                    if secret_map
+                    else dict(step.params)
+                ),
+                comment=step.comment,
+            )
             try:
-                run_step(step, ctx)
+                run_step(exec_step, ctx)
             except AuthoringError as exc:
                 turn_failed = True
                 consecutive_failures += 1
@@ -1197,6 +1295,13 @@ def run_session_authoring(
                 history.append(execution_fail_row)
                 turn_rec.failed.append(execution_fail_row)
                 break
+            # 同步执行层规范化后的 locator（始终保持占位遮罩，绝不原地回写明文敏感参数）
+            if "locator" in exec_step.params and isinstance(step.params, dict):
+                norm_loc = str(exec_step.params["locator"])
+                step.params["locator"] = (
+                    mask_text(norm_loc, secret_map) if secret_map else norm_loc
+                )
+                masked_step_dict = step.to_dict()
             consecutive_failures = 0
             step_row: dict[str, Any] = {
                 **masked_step_dict,
@@ -1254,8 +1359,8 @@ def run_session_authoring(
                 page_sig,
                 page_changing=step.keyword_id in PAGE_CHANGING_KEYWORD_IDS,
             )
-            # 页面可能已变：停本回合，下一回合重新观察后再规划
-            if (
+            # 页面可能已变：停本回合，下一回合重新观察后再规划（只读 dry_run/try_page 允许单回合返回多步预览）
+            if not (try_page or dry_run) and (
                 step.keyword_id in PAGE_CHANGING_KEYWORD_IDS
                 or role in {"navigate", "scroll", "backtrack"}
             ):
@@ -1290,7 +1395,9 @@ def run_session_authoring(
     else:
         warnings.append("达到回合上限，可能未完全完成目标")
 
-    session_verified = True
+    session_verified = not dry_run
+    if dry_run:
+        goal_completed = False
     if nav_ledger is not None:
         if nav_ledger.pending is not None:
             goal_completed = False
@@ -1323,6 +1430,7 @@ def run_session_authoring(
                         platform=platform,
                         checkpoints=nav_ledger.replay_frame_checkpoints(),
                         check_trace=final_replay_checks,
+                        secret_map=secret_map,
                     )
                 session_verified = replay_ok
                 trace.replay = {
@@ -1365,15 +1473,34 @@ def run_session_authoring(
         if evidence_reason and evidence_reason not in miss:
             warnings.append(evidence_reason)
 
-    judge = judge_authoring_goal(
-        natural_language=nl,
-        recorded=recorded,
-        goal_completed=goal_completed,
-        warnings=warnings,
-        chat=chat,
-        platform=platform,
-        target_confirmed=target_confirmed,
-    )
+    if llm_calls < max_llm_calls:
+        judge = judge_authoring_goal(
+            natural_language=nl,
+            recorded=recorded,
+            goal_completed=goal_completed,
+            warnings=warnings,
+            chat=chat,
+            platform=platform,
+            target_confirmed=target_confirmed,
+            secret_map=secret_map,
+        )
+        if judge and str(judge.get("source") or "") == "llm":
+            llm_calls += 1
+    else:
+        from .goal_judge import goal_judge_enabled, heuristic_goal_judge
+
+        judge = (
+            heuristic_goal_judge(
+                goal_completed=goal_completed,
+                recorded=recorded,
+                warnings=warnings,
+                platform=platform,
+                natural_language=nl,
+                target_confirmed=target_confirmed,
+            )
+            if goal_judge_enabled()
+            else None
+        )
     # 事后裁判不改写已记录步骤；passed=false 时禁止把草稿标成已完成
     if judge:
         trace.goal_judge = judge
@@ -1384,7 +1511,7 @@ def run_session_authoring(
         if judge.get("passed") is False:
             goal_completed = False
 
-    trace.title = title
+    trace.title = mask_text(title, secret_map)
     trace.goal_completed = goal_completed
     return AuthoringDraft(
         title=title,
@@ -1396,6 +1523,7 @@ def run_session_authoring(
         session_verified=session_verified,
         goal_completed=goal_completed,
         decision_trace=trace.to_dict(),
+        secret_map=dict(secret_map),
     )
 
 
@@ -1408,10 +1536,14 @@ def try_page_nl(
     on_progress: ProgressFn | None = None,
     cancel_event: Any = None,
 ) -> AuthoringDraft:
-    """检视器/对话框「试一句」：当前页最多 1 回合、少量步骤，不追求完整用例。
+    """检视器/对话框「试一句」：当前页只读预览，不重启应用/重导航，不真实点击页面。
 
-    用于确认模型是否理解当前页，结果可预览；正式编写仍走 ``run_session_authoring``。
+    ``executor is None`` 时注入只读 no-op 执行器；单测显式传 ``executor`` 时尊重调用方。
     """
+    is_dry_run = executor is None
+    effective_executor: StepExecutor = (
+        (lambda _step, _ctx: None) if is_dry_run else executor
+    )
     trial = AuthoringRequest(
         natural_language=request.natural_language,
         platform=request.platform,
@@ -1425,15 +1557,18 @@ def try_page_nl(
         activity_name=request.activity_name,
         start_url=request.start_url,
         app_label=request.app_label,
+        use_current_app=True,
         input_texts=request.input_texts,
     )
     draft = run_session_authoring(
         trial,
         ctx=ctx,
         chat=chat,
-        executor=executor,
+        executor=effective_executor,
         on_progress=on_progress,
         cancel_event=cancel_event,
+        dry_run=is_dry_run,
+        try_page=True,
     )
     draft.warnings = list(draft.warnings) + ["当前页理解预览：未写入工程"]
     draft.mode = "try_page"

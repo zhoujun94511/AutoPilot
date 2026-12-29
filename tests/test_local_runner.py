@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from subprocess import TimeoutExpired
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -39,11 +41,17 @@ def test_start_stop_subprocess(monkeypatch):
     assert "--token" not in args
     assert "--token-env" in args and "MC_API_TOKEN" in args
     assert kwargs["env"]["MC_API_TOKEN"] == "dev-mc-token"
+    assert Path(kwargs["cwd"]).resolve() == Path(__file__).resolve().parents[1]
+    stop_path = Path(kwargs["env"]["MC_RUNNER_STOP_FILE"])
+    assert not stop_path.exists()
 
     fake.poll.return_value = None
-    fake.wait.return_value = 0
+    fake.wait.side_effect = [TimeoutExpired("runner", 0), 0]
+    assert p.stop(timeout=0) is False
+    assert stop_path.exists() and p.running
     assert p.stop() is True
-    fake.terminate.assert_called_once()
+    fake.terminate.assert_not_called()
+    assert not stop_path.exists()
     assert not p.running
 
 

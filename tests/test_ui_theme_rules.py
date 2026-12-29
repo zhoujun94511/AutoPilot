@@ -3,6 +3,8 @@
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -24,11 +26,7 @@ def test_ui_theme_audit_passes() -> None:
 
 
 def main() -> int:
-    try:
-        test_ui_theme_audit_passes()
-    except AssertionError:
-        return 1
-    return 0
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

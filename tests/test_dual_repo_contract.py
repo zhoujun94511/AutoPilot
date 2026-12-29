@@ -8,6 +8,8 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from autopilot.mgmt.client import MgmtClient
 from autopilot.mgmt.pack import zip_project_dir
 from autopilot.mgmt.runtime_contract import (
@@ -122,9 +124,17 @@ def test_result_status_mapping_evidence(tmp_path):
     assert rows[0]["automation_status_evidence"] == "MAPPING_REQUIRED"
 
 
-def test_runtime_public_capability_contract_matches_platform():
+@pytest.fixture(scope="module")
+def repo_roots() -> tuple[Path, Path]:
     ide_root = Path(__file__).resolve().parents[1]
     platform_root = ide_root.parent / "Autopilot-Platform"
+    if not platform_root.is_dir():
+        pytest.skip("Autopilot-Platform checkout is required for cross-repository checks")
+    return ide_root, platform_root
+
+
+def test_runtime_public_capability_contract_matches_platform(repo_roots):
+    ide_root, platform_root = repo_roots
     ide = json.loads(
         (ide_root / "contracts" / "runtime_contract.json").read_text(encoding="utf-8")
     )
@@ -141,14 +151,11 @@ def test_runtime_public_capability_contract_matches_platform():
     assert "-" not in str(platform["runtime_version"])
 
 
-def test_jsonschema_mirrors_platform_byte_identical():
+def test_jsonschema_mirrors_platform_byte_identical(repo_roots):
     """AUD-P2-002：IDE 须镜像 Platform 权威 jsonschema 全集。"""
-    ide_root = Path(__file__).resolve().parents[1]
-    platform_root = ide_root.parent / "Autopilot-Platform"
-    if not (platform_root / "contracts" / "jsonschema").is_dir():
-        return
     from tools.check_dual_repo_contract import check_jsonschema_sync
 
+    ide_root, platform_root = repo_roots
     check_jsonschema_sync(ide_root, platform_root)
     expected = {
         "artifact_manifest.v1.json",
@@ -165,25 +172,17 @@ def test_jsonschema_mirrors_platform_byte_identical():
     assert expected <= ide_names
 
 
-def test_ai_codegen_wire_semantics_match_platform():
-    ide_root = Path(__file__).resolve().parents[1]
-    platform_root = ide_root.parent / "Autopilot-Platform"
-    if not (platform_root / "autopilot_platform" / "platform").is_dir():
-        return
+def test_ai_codegen_wire_semantics_match_platform(repo_roots):
     from tools.check_dual_repo_contract import check_ai_codegen_wire_semantics
 
-    check_ai_codegen_wire_semantics(ide_root, platform_root)
+    check_ai_codegen_wire_semantics(*repo_roots)
 
 
-def test_dual_repo_contract_checker_when_platform_present():
+def test_dual_repo_contract_checker_when_platform_present(repo_roots):
     """门禁脚本须可执行；覆盖 engine 字节一致与 Platform ap 依赖可达。"""
-    ide_root = Path(__file__).resolve().parents[1]
-    platform_root = ide_root.parent / "Autopilot-Platform"
-    if not (platform_root / "autopilot_platform" / "ap").is_dir():
-        return
     from tools.check_dual_repo_contract import check_contracts
 
-    check_contracts(ide_root, platform_root)
+    check_contracts(*repo_roots)
 
 
 def test_main_ui_really_calls_enqueue_endpoint():

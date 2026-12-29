@@ -10,7 +10,6 @@ locator（type/value/mode，AND/OR 显示 tag+properties 摘要）；增删元�
 
 from __future__ import annotations
 
-import os
 from typing import Optional
 
 from ..theme import apply_panel_theme, init_panel_style, resolve_theme
@@ -31,7 +30,7 @@ from PyQt6.QtWidgets import (
     QMenu,
 )
 
-from ...model.mapfile import MapFile, MapElement, Locator, LOCATOR_TYPES
+from ...model.mapfile import MapFile, MapElement, Locator, LOCATOR_TYPES, map_file_stem
 
 
 _ROLE_ELEMENT = Qt.ItemDataRole.UserRole
@@ -180,15 +179,7 @@ class MapEditor(QWidget):
         """当前选中元素的 map::文件stem::元素名；无选中则空。"""
         if self._mapfile is None or self._current is None:
             return ""
-        src = getattr(self._mapfile, "source_path", "") or ""
-        base = os.path.basename(src) if src else (getattr(self._mapfile, "name", "") or "map")
-        stem = base
-        for suf in (".map.yaml", ".map.yml", ".map"):
-            if stem.lower().endswith(suf):
-                stem = stem[: -len(suf)]
-                break
-        else:
-            stem = os.path.splitext(stem)[0]
+        stem = map_file_stem(self._mapfile.source_path) or self._mapfile.name
         name = (self._current.name or "").strip()
         if not stem or not name:
             return ""

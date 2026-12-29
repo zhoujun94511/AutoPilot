@@ -1,9 +1,13 @@
 """APK 解析(pyaxmlparser) + SDK 控件遍历 测试。"""
 
-import os
+import plistlib
 import sys
+import zipfile
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # noinspection PyBroadException
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -15,50 +19,34 @@ from autopilot.keywords.mobile.driver import get_manager
 from autopilot.model.testcase import TestCase, Step, ParamValue
 from autopilot.engine import Executor, FaultStrategy
 
-# 复用本地真实 apk 验证解析
-APK = r"D:/projectx/WebAppFlaskscrcpy/.venv/Lib/site-packages/uiautomator2/assets/app-uiautomator.apk"
-IPA = r"D:/plantscope/AIID/ipa/aitou.ipa"
-IPA_BUNDLE = "imobile.broadcast.app"
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_ipa_parse() -> bool:
-    if not os.path.exists(IPA):
-        print("IPA 解析: ⏭ 跳过(无样例 ipa)")
-        return True
+def parse_package(path: Path) -> ExecutionContext:
     ctx = ExecutionContext()
-    tc = TestCase(name="ipa")
-    tc.case.steps = [
-        Step("mobile_app_get_package_and_activity", "解析ipa", params=[
-            ParamValue("appFile", IPA),
-        ]),
-    ]
-    res = Executor(ctx, fault_strategy=FaultStrategy.STOP).run_testcase(tc)
-    ok = (res.counts().get("FAIL", 0) == 0
-          and ctx.get_var("app_package") == IPA_BUNDLE)
-    print("IPA 解析:", "✅" if ok else "❌",
-          "app_package=", ctx.get_var("app_package"))
-    return ok
+    case = TestCase(name="解析安装包")
+    case.case.steps = [Step("mobile_app_get_package_and_activity", params=[
+        ParamValue("appFile", str(path)),
+    ])]
+    result = Executor(ctx, fault_strategy=FaultStrategy.STOP).run_testcase(case)
+    assert result.counts().get("PASS") == 1, result.results
+    return ctx
 
 
-def test_apk_parse() -> bool:
-    if not os.path.exists(APK):
-        print("APK 解析: ⏭ 跳过(无样例 apk)")
-        return True
-    ctx = ExecutionContext()
-    tc = TestCase(name="apk")
-    tc.case.steps = [
-        Step("mobile_app_get_package_and_activity", "解析apk", params=[
-            ParamValue("appFile", APK),
-        ]),
-    ]
-    res = Executor(ctx, fault_strategy=FaultStrategy.STOP).run_testcase(tc)
-    ok = (res.counts().get("FAIL", 0) == 0
-          and ctx.get_var("app_package") == "com.github.uiautomator"
-          and "MainActivity" in (ctx.get_var("app_activity") or ""))
-    print("APK 解析(pyaxmlparser):", "✅" if ok else "❌",
-          "app_package=", ctx.get_var("app_package"),
-          "app_activity=", ctx.get_var("app_activity"))
-    return ok
+def test_ipa_parse(tmp_path):
+    ipa = tmp_path / "checkout.ipa"
+    bundle = "com.example.checkout"
+    with zipfile.ZipFile(ipa, "w") as archive:
+        archive.writestr("Payload/Checkout.app/Info.plist", plistlib.dumps({"CFBundleIdentifier": bundle}))
+    ctx = parse_package(ipa)
+    assert ctx.get_var("app_package") == bundle
+    assert ctx.get_var("app_activity") == ""
+
+
+def test_apk_parse():
+    ctx = parse_package(ROOT / "resources" / "re_uiautomator" / "app-uiautomator.apk")
+    assert ctx.get_var("app_package") == "com.github.uiautomator"
+    assert ctx.get_var("app_activity") == "com.github.uiautomator.MainActivity"
 
 
 PAGE_SOURCE = """<?xml version="1.0" encoding="UTF-8"?>
@@ -79,7 +67,7 @@ class FakeSDKDriver:
     def back(self): pass
 
 
-def test_sdk_ergodic() -> bool:
+def test_sdk_ergodic():
     ctx = ExecutionContext()
     fake = FakeSDKDriver()
     get_manager(ctx).driver_factory = lambda *_a, **_k: fake
@@ -90,17 +78,12 @@ def test_sdk_ergodic() -> bool:
             ParamValue("type", "android"), ParamValue("depth", "1")]),
     ]
     res = Executor(ctx, fault_strategy=FaultStrategy.CONTINUE).run_testcase(tc)
-    # 2 个 clickable=true 节点应被点击（中心点）
-    ok = (res.counts().get("FAIL", 0) == 0 and len(fake.taps) == 2
-          and fake.taps[0] == (105, 255) and fake.taps[1] == (105, 355))
-    print("SDK 控件遍历:", "✅" if ok else "❌", "taps=", fake.taps)
-    return ok
+    assert res.counts().get("PASS") == 2, res.results
+    assert fake.taps == [(105, 255), (105, 355)]
 
 
 def main() -> int:
-    ok = all([test_apk_parse(), test_ipa_parse(), test_sdk_ergodic()])
-    print("\n总结:", "✅ 全部通过" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return pytest.main([__file__])
 
 
 if __name__ == "__main__":

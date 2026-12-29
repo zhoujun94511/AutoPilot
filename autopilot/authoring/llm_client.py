@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from typing import Any, Callable
 
-from ..intent.config import vision_api_key, vision_base_url, vision_timeout_sec
+from ..intent import config as _intent_cfg
 from ..runtime.log import get_logger
 from .contract import AuthoringError
 
@@ -22,6 +23,7 @@ AI_CODEGEN_WIRE_MAJOR = "1"
 #: 界面上给用户能执行的动作（登录 / 找管理员）。
 NO_LOCAL_KEY_MESSAGE = "AI 服务尚未就绪：请登录管理台，或联系管理员开通 AI 能力。"
 _LAST_PLATFORM_CAPABILITIES: dict[str, Any] = {}
+_CAPABILITIES_LOCK = threading.Lock()
 
 
 def validate_platform_wire_contract(payload: dict[str, Any]) -> None:
@@ -61,14 +63,44 @@ def platform_llm_capabilities() -> dict[str, Any]:
     validate_platform_wire_contract(out)
     if not bool(out.get("enabled")):
         raise AuthoringError("管理台尚未开通 AI 能力，请联系管理员配置后再试。")
-    _LAST_PLATFORM_CAPABILITIES.clear()
-    _LAST_PLATFORM_CAPABILITIES.update(out)
+    with _CAPABILITIES_LOCK:
+        _LAST_PLATFORM_CAPABILITIES.clear()
+        _LAST_PLATFORM_CAPABILITIES.update(out)
     return dict(out)
 
 
 def last_platform_llm_capabilities() -> dict[str, Any]:
     """最近一次平台预检/调用返回的能力快照（不含 Key）。"""
-    return dict(_LAST_PLATFORM_CAPABILITIES)
+    with _CAPABILITIES_LOCK:
+        return dict(_LAST_PLATFORM_CAPABILITIES)
+
+
+def _env_str(name: str) -> str:
+    return (os.environ.get(name) or "").strip()
+
+
+def _explicit_provider_env() -> str:
+    return (
+        _env_str("AP_AI_PROVIDER") or _env_str("AUTOPILOT_AUTHORING_PROVIDER")
+    ).lower()
+
+
+def local_api_key(model: str = "") -> str:
+    """解析本机直连 LLM API Key（与生效 Provider 严格同源，禁止跨厂商混用 Key）。"""
+    if not _intent_cfg.vision_local_key_allowed():
+        return ""
+    for key in ("AUTOPILOT_VISION_API_KEY", "AP_AI_API_KEY"):
+        val = _env_str(key)
+        if val:
+            return val
+    exp = _explicit_provider_env()
+    if not model and not _env_str("AUTOPILOT_AUTHORING_PROVIDER"):
+        return _intent_cfg.vision_api_key()
+    prov = _intent_cfg.resolve_provider(exp, model=model)
+    for key in _intent_cfg.provider_key_envs(prov):
+        if val := _env_str(key):
+            return val
+    return _intent_cfg.custom_gateway_fallback_key(prov)
 
 
 def assert_llm_ready() -> str:
@@ -83,7 +115,7 @@ def assert_llm_ready() -> str:
         if not settings.mc_is_logged_in():
             raise AuthoringError("请先登录管理台，再使用 AI 辅助编写。")
         platform_llm_capabilities()
-    elif not vision_api_key():
+    elif not local_api_key():
         raise AuthoringError(NO_LOCAL_KEY_MESSAGE)
     return mode
 
@@ -124,14 +156,14 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     raw = (text or "").strip()
     if not raw:
         raise AuthoringError("LLM 返回为空")
-    fence = re.search(r"```(?:json)?\s*(\{.*?})\s*```", raw, re.DOTALL | re.IGNORECASE)
-    if fence:
-        raw = fence.group(1)
-    else:
-        start = raw.find("{")
-        end = raw.rfind("}")
-        if 0 <= start < end:
-            raw = raw[start : end + 1]
+    if raw.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", raw, count=1, flags=re.IGNORECASE)
+        stripped = re.sub(r"\s*```\s*$", "", stripped, count=1)
+        raw = stripped.strip()
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if 0 <= start < end:
+        raw = raw[start : end + 1]
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -153,35 +185,120 @@ def normalize_llm_purpose(purpose: str | None) -> str:
     return "authoring"
 
 
-def model_for_purpose(purpose: str | None = "authoring") -> str:
-    """本机按用途选模型：locate → PLANNING → 默认 Vision/AP_AI_MODEL。
+DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
+DEFAULT_QWEN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+ANTHROPIC_API_VERSION = "2023-06-01"
 
-    - ``AP_AI_LOCATE_MODEL`` / ``AUTOPILOT_AUTHORING_LOCATE_MODEL``
-    - ``AP_AI_PLANNING_MODEL`` / ``AUTOPILOT_AUTHORING_PLANNING_MODEL``
-    未配置时回落 ``chat_model()``（纯文本 Chat，不含 Vision 识图回落）。
+
+def _is_claude_5_model(model: str) -> bool:
+    """Claude 5.x（如 claude-sonnet-5 / claude-opus-5-0 / claude-5-*）需省略 temperature。
+
+    注意区分 claude-3-5-* 与 claude-sonnet-4-5（主版本为 3 / 4，次版本为 5）。
     """
-    from ..intent.config import chat_model
+    m = (model or "").strip().lower()
+    return bool(re.match(r"^claude-(?:5(?:$|[-._])|[a-z]+-5(?:$|[-._]))", m))
 
+
+def model_for_purpose(purpose: str | None = "authoring") -> str:
+    """本机按用途选模型：locate → PLANNING → 厂商专属环境变量 → 生效厂商默认模型。"""
     kind = normalize_llm_purpose(purpose)
     if kind == "locate":
         for key in ("AP_AI_LOCATE_MODEL", "AUTOPILOT_AUTHORING_LOCATE_MODEL"):
-            val = (os.environ.get(key) or "").strip()
+            val = _env_str(key)
             if val:
                 return val
     if kind in ("locate", "planning", "authoring"):
         for key in ("AP_AI_PLANNING_MODEL", "AUTOPILOT_AUTHORING_PLANNING_MODEL"):
-            val = (os.environ.get(key) or "").strip()
+            val = _env_str(key)
             if val:
                 return val
-    return chat_model()
+    if val := _env_str("AP_AI_MODEL"):
+        return val
+    exp = _explicit_provider_env()
+    if exp == "anthropic":
+        return _env_str("ANTHROPIC_MODEL") or DEFAULT_ANTHROPIC_MODEL
+    if exp == "qwen":
+        return _env_str("QWEN_MODEL") or _env_str("DASHSCOPE_MODEL") or "qwen-plus"
+    if exp == "gemini":
+        return _env_str("GEMINI_MODEL") or "gemini-2.5-flash"
+    if exp == "deepseek":
+        return _env_str("DEEPSEEK_MODEL") or _intent_cfg.provider_default_model("deepseek")
+    if exp == "openai":
+        return _env_str("OPENAI_MODEL") or _intent_cfg.provider_default_model("openai")
+
+    for model_env in (
+        "ANTHROPIC_MODEL",
+        "DEEPSEEK_MODEL",
+        "OPENAI_MODEL",
+        "QWEN_MODEL",
+        "DASHSCOPE_MODEL",
+        "GEMINI_MODEL",
+    ):
+        if val := _env_str(model_env):
+            return val
+    return _intent_cfg.provider_default_model(_intent_cfg.resolve_provider(exp))
+
+
+def local_model(purpose: str | None = "authoring") -> str:
+    """本机直连默认模型解析（等价于 ``model_for_purpose``）。"""
+    return model_for_purpose(purpose)
+
+
+def local_base_url(model: str = "") -> str:
+    """按显式配置 / 厂商环境变量 / 模型前缀解析本机直连 Base URL（与 local_api_key 同源）。"""
+    for key in ("AUTOPILOT_VISION_BASE_URL", "AP_AI_BASE_URL"):
+        if val := _env_str(key):
+            return val.rstrip("/")
+    prov = _intent_cfg.resolve_provider(_explicit_provider_env(), model=model)
+    return _intent_cfg.provider_base_url(prov)
+
+
+def _use_anthropic_messages_api(provider_hint: str, model: str, base_url: str) -> bool:
+    """判定是否走原生 Anthropic Messages API（而非 OpenAI /chat/completions 兼容网关）。"""
+    exp = (provider_hint or "").strip().lower()
+    if exp == "anthropic":
+        return True
+    if exp in ("openai", "deepseek", "qwen", "gemini", "ollama", "openrouter"):
+        return False
+    url_low = (base_url or "").strip().lower()
+    m_low = (model or "").strip().lower()
+    if "api.anthropic.com" in url_low or "anthropic" in url_low:
+        return True
+    if m_low.startswith("claude-") and _env_str("ANTHROPIC_API_KEY"):
+        # 若用户显式指向第三方 OpenAI 兼容网关（如 openrouter），不强切原生端点
+        explicit_compat = _env_str("AP_AI_BASE_URL") or _env_str("OPENAI_BASE_URL")
+        if not explicit_compat:
+            return True
+    return False
+
+
+def _extract_anthropic_content_text(data: Any) -> str:
+    if not isinstance(data, dict):
+        raise AuthoringError("LLM 响应结构异常: Anthropic 返回非对象")
+    blocks = data.get("content")
+    if not isinstance(blocks, list):
+        raise AuthoringError("LLM 响应结构异常: Anthropic 缺少 content 数组")
+    parts: list[str] = []
+    for block in blocks:
+        if isinstance(block, dict):
+            btype = str(block.get("type") or "text").strip().lower()
+            if btype == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        elif isinstance(block, str):
+            parts.append(block)
+    return "".join(parts)
 
 
 def chat_local(prompt: str, *, purpose: str = "authoring") -> str:
-    """直连 OpenAI 兼容 Chat Completions（AP_AI_* / Vision 同源配置；开发逃生口）。"""
-    key = vision_api_key()
+    """直连本机配置的厂商 API（Anthropic 原生 Messages API 或 OpenAI 兼容 Chat Completions）。"""
+    exp_provider = _explicit_provider_env()
+    model = model_for_purpose(purpose)
+    key = local_api_key(model)
     if not key:
         log.warning(
-            "本机未配置 AI Key（AP_AI_API_KEY / AUTOPILOT_VISION_API_KEY），"
+            "本机未配置 AI Key（AP_AI_API_KEY / ANTHROPIC_API_KEY / AUTOPILOT_VISION_API_KEY），"
             "且未登录管理台"
         )
         raise AuthoringError(NO_LOCAL_KEY_MESSAGE)
@@ -195,17 +312,8 @@ def chat_local(prompt: str, *, purpose: str = "authoring") -> str:
     )
     from ..intent.config import vision_reasoning_effort, vision_temperature
 
-    model = model_for_purpose(purpose)
-    base = vision_base_url()
-    provider = detect_provider("", model, base)
-    url = f"{base.rstrip('/')}/chat/completions"
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": "你只输出合法 JSON，不要 Markdown。"},
-            {"role": "user", "content": prompt},
-        ],
-    }
+    base = local_base_url(model)
+    provider = detect_provider(exp_provider, model, base)
     raw_max_tokens = (
         os.environ.get("AP_AI_CODEGEN_MAX_TOKENS")
         or os.environ.get("AP_AI_MAX_TOKENS")
@@ -215,6 +323,44 @@ def chat_local(prompt: str, *, purpose: str = "authoring") -> str:
         max_tokens = max(512, min(8192, int(raw_max_tokens)))
     except ValueError:
         max_tokens = 4096
+
+    system_prompt = "你只输出合法 JSON，不要 Markdown。"
+    if _use_anthropic_messages_api(exp_provider, model, base):
+        clean_base = base.rstrip("/")
+        url = (
+            f"{clean_base}/messages"
+            if clean_base.endswith("/v1")
+            else f"{clean_base}/v1/messages"
+        )
+        anth_body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if not _is_claude_5_model(model) and not should_omit_temperature(
+            "anthropic", model
+        ):
+            anth_body["temperature"] = vision_temperature()
+        headers = {
+            "x-api-key": key,
+            "anthropic-version": ANTHROPIC_API_VERSION,
+            "Content-Type": "application/json",
+        }
+        with httpx.Client(timeout=_intent_cfg.vision_timeout_sec()) as client:
+            resp = client.post(url, headers=headers, json=anth_body)
+            resp.raise_for_status()
+            data = resp.json()
+        return _extract_anthropic_content_text(data)
+
+    url = f"{base.rstrip('/')}/chat/completions"
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+    }
     apply_max_output_tokens(body, model, max_tokens)
     apply_reasoning_to_body(
         body,
@@ -223,10 +369,11 @@ def chat_local(prompt: str, *, purpose: str = "authoring") -> str:
         effort=vision_reasoning_effort(),
         base_url=base,
     )
-    if not should_omit_temperature(provider, model):
+    thinking_on = body.get("thinking") == {"type": "enabled"}
+    if not should_omit_temperature(provider, model, thinking_enabled=bool(thinking_on)):
         body["temperature"] = vision_temperature()
 
-    with httpx.Client(timeout=vision_timeout_sec()) as client:
+    with httpx.Client(timeout=_intent_cfg.vision_timeout_sec()) as client:
         resp = client.post(
             url,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -283,8 +430,9 @@ def chat_platform(prompt: str, *, purpose: str = "authoring") -> str:
     capabilities = out.get("capabilities")
     if isinstance(capabilities, dict):
         validate_platform_wire_contract(capabilities)
-        _LAST_PLATFORM_CAPABILITIES.clear()
-        _LAST_PLATFORM_CAPABILITIES.update(capabilities)
+        with _CAPABILITIES_LOCK:
+            _LAST_PLATFORM_CAPABILITIES.clear()
+            _LAST_PLATFORM_CAPABILITIES.update(capabilities)
     content = out.get("content") or out.get("text") or ""
     if not content and isinstance(out.get("steps"), list):
         return json.dumps(out, ensure_ascii=False)

@@ -381,3 +381,73 @@ class AppiumControlSink(ControlSink):
         except Exception:
             pass
         drv.execute_script("mobile: setPasteboard", {"content": str(text)})
+
+
+class CoreDeviceControlSink(ControlSink):
+    """iOS 27+ 免 WDA CoreDevice 原生 HID 控制汇（与 HEVC 共享单一 RSD 隧道）。"""
+
+    def __init__(self, controller) -> None:
+        self._c = controller
+
+    def capabilities(self) -> set:
+        return {
+            CAP_LONG_PRESS,
+            CAP_DOUBLE_TAP,
+            CAP_CLIPBOARD_GET,
+            CAP_CLIPBOARD_SET,
+            "home",
+            "volume_up",
+            "volume_down",
+            "lock",
+            "screenshot",
+        }
+
+    def resolution(self) -> Optional[tuple]:
+        # noinspection PyBroadException
+        try:
+            w, h = self._c.get_window_size_tuple()
+            return (w, h) if w > 0 and h > 0 else None
+        except Exception:
+            return None
+
+    def set_portrait_size(self, width: int, height: int) -> None:
+        setter = getattr(self._c, "set_portrait_size", None)
+        if callable(setter) and width > 0 and height > 0:
+            setter(int(width), int(height))
+
+    def tap(self, x, y) -> None:
+        self._c.tap(float(x), float(y))
+
+    def swipe(self, x1, y1, x2, y2, duration_ms: int = 200) -> None:
+        self._c.swipe(float(x1), float(y1), float(x2), float(y2), duration_ms=int(duration_ms))
+
+    def long_press(self, x, y, duration_ms: int = 600) -> None:
+        self._c.long_press(float(x), float(y), duration_ms=int(duration_ms))
+
+    def double_tap(self, x, y) -> None:
+        self._c.double_tap(float(x), float(y))
+
+    def text(self, s: str) -> None:
+        self._c.input_text(str(s))
+
+    def key(self, name: str) -> None:
+        if name == "home":
+            self._c.press_button("home")
+        elif name == "volume_up":
+            self._c.press_button("volumeup")
+        elif name == "volume_down":
+            self._c.press_button("volumedown")
+        elif name == "lock":
+            self._c.press_button("lock")
+        elif name == "screenshot":
+            self._c.press_button("snapshot")
+        elif name == "enter":
+            self._c.input_text("\n")
+        elif name == "delete":
+            self._c.input_text("\b")
+
+    def get_clipboard(self) -> str:
+        return self._c.get_pasteboard()
+
+    def set_clipboard(self, text: str) -> None:
+        self._c.set_pasteboard(str(text))

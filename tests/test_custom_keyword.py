@@ -4,6 +4,8 @@
 实参→局部变量绑定、形参默认值补缺、局部作用域恢复、递归防护，以及 .ks 加载与索引。
 """
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -69,7 +71,7 @@ def _case_calling(ks_id: str, **params) -> TestCase:
     return tc
 
 
-def test_load_keyword() -> bool:
+def test_load_keyword() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         _write_project(tmp)
         kd = loader.load_keyword(os.path.join(tmp, "keywords", "greet.ks"))
@@ -77,10 +79,10 @@ def test_load_keyword() -> bool:
               and len(kd.steps) == 2 and kd.param("who") is not None
               and kd.param("who").default == "world")
     print("加载 .ks 定义:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_expand_and_scope() -> bool:
+def test_expand_and_scope() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         _write_project(tmp)
         store = discover_keywords(tmp)
@@ -96,10 +98,10 @@ def test_expand_and_scope() -> bool:
             and res.passed
         )
     print("展开+局部作用域:", "✅" if ok else "❌", f"logs={ctx.logs} greeted={ctx.get_var('greeted')}")
-    return ok
+    assert ok
 
 
-def test_default_param() -> bool:
+def test_default_param() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         _write_project(tmp)
         store = discover_keywords(tmp)
@@ -108,10 +110,10 @@ def test_default_param() -> bool:
         ex.run_testcase(_case_calling("greet_verb"))   # 不传 who → 用默认 world
         ok = "world" in ctx.logs
     print("形参默认值补缺:", "✅" if ok else "❌", f"logs={ctx.logs}")
-    return ok
+    assert ok
 
 
-def test_recursion_guard() -> bool:
+def test_recursion_guard() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         _write_project(tmp)
         store = discover_keywords(tmp)
@@ -120,24 +122,19 @@ def test_recursion_guard() -> bool:
         skipped = [r for r in res.results if r.status == "SKIP" and "递归" in r.message]
         ok = len(skipped) >= 1   # 第二层自调用被拦截
     print("递归防护:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_missing_ks() -> bool:
+def test_missing_ks() -> None:
     ex = Executor(ExecutionContext(), FaultStrategy.CONTINUE, keyword_store=None)
     res = ex.run_testcase(_case_calling("nonexistent"))
     ok = any(r.status == "NOIMPL" for r in res.results)
     print("未找到定义→NOIMPL:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_load_keyword(), test_expand_and_scope(), test_default_param(),
-        test_recursion_guard(), test_missing_ks(),
-    ])
-    print("\n总结:", "✅ 自定义关键字(.ks)执行全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

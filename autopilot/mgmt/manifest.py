@@ -11,12 +11,20 @@ from pathlib import Path
 from typing import Any
 
 from .entries import list_runnable_entries
-from .pack import _INCLUDE_SUFFIXES, _MAX_FILE_BYTES, _SKIP_DIR_NAMES, _SKIP_SUFFIXES
+from .pack import (
+    _EXCLUDED_FILENAMES,
+    _INCLUDE_SUFFIXES,
+    _MAX_FILE_BYTES,
+    _SKIP_DIR_NAMES,
+    _SKIP_SUFFIXES,
+)
 
 
 def _is_included_file(filename: str) -> bool:
     lower = filename.lower()
-    if lower.startswith(".") or lower in ("thumbs.db", "desktop.ini", "manifest.json"):
+    if lower.startswith(".") or lower in _EXCLUDED_FILENAMES:
+        return False
+    if lower.endswith(".authoring.trace.json"):
         return False
     if any(lower.endswith(s) for s in _SKIP_SUFFIXES):
         return False
@@ -29,12 +37,18 @@ def iter_project_files(project_dir: str) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
-            d for d in dirnames if d not in _SKIP_DIR_NAMES and not d.startswith(".")
+            d
+            for d in dirnames
+            if d not in _SKIP_DIR_NAMES
+            and not d.startswith(".")
+            and not os.path.islink(os.path.join(dirpath, d))
         ]
         for fn in filenames:
             if not _is_included_file(fn):
                 continue
             full = os.path.join(dirpath, fn)
+            if os.path.islink(full):
+                continue
             try:
                 if os.path.getsize(full) > _MAX_FILE_BYTES:
                     continue
@@ -63,21 +77,24 @@ def content_sha256(project_dir: str) -> str:
     return h.hexdigest()
 
 
-def _read_case_ids(path: str) -> dict[str, str]:
-    try:
-        # noinspection PyUnresolvedReferences
-        import yaml
+def _case_capabilities(data: dict[str, Any], capabilities: set[str]) -> None:
+    from .binding_coverage import active_steps
 
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {}
-        return {
-            "automation_case_id": str(data.get("automation_case_id") or ""),
-            "logical_case_id": str(data.get("logical_case_id") or ""),
-            "case_key": str(data.get("case_key") or ""),
-        }
-    except (ImportError, OSError, UnicodeDecodeError, ValueError, TypeError, AttributeError):
-        return {}
+    platform = str(data.get("platform") or "").lower()
+    if platform in ("http", "android", "ios", "web"):
+        capabilities.add(platform)
+    for node in active_steps(data):
+        keyword = str(node.get("step") or "")
+        params = node.get("params")
+        params = params if isinstance(params, dict) else {}
+        if keyword.startswith(("http_", "json_")) or (keyword == "intent_act" and params.get("channel") == "http"):
+            capabilities.add("http")
+        elif keyword.startswith("web_") and not keyword.startswith("web_common_"):
+            capabilities.add("web")
+        elif keyword.startswith(("appium_", "mobile_", "native_")):
+            mobile_platform = str(params.get("type") or platform).lower()
+            if mobile_platform in ("ios", "android"):
+                capabilities.add(mobile_platform)
 
 
 def build_artifact_manifest(
@@ -91,50 +108,38 @@ def build_artifact_manifest(
     root = os.path.abspath(project_dir)
     entries = list_runnable_entries(root)
     case_index: list[dict[str, str]] = []
+    from .binding_coverage import binding_coverage
+    from .case_trace import load_tc_yaml
+    from ..intent.bindings import binding_path
+
+    capabilities: set[str] = set()
+    incomplete = set()
+    intent_total = bound_total = 0
     for e in entries:
         rel = e.get("path") or ""
         item: dict[str, str] = {"relative_path": rel}
         if (e.get("kind") or "") == "case":
-            meta = _read_case_ids(os.path.join(root, rel.replace("/", os.sep)))
-            for k, v in meta.items():
-                if v:
-                    item[k] = v
+            data = load_tc_yaml(str(Path(root) / rel)) or {}
+            _case_capabilities(data, capabilities)
+            for key in ("revision_id", "automation_case_id", "logical_case_id", "case_key"):
+                if data.get(key):
+                    item[key] = str(data[key])
+            if lid := item.get("logical_case_id"):
+                total, bound = binding_coverage(root, lid, data)
+                intent_total += total
+                bound_total += bound
+                if bound < total:
+                    incomplete.add(lid)
         case_index.append(item)
-
-    caps: list[str] = []
-    # 粗略能力标签：有移动对象库/用例则声明常见能力
-    lower_blob = " ".join(p for _, p in iter_project_files(root)).lower()
-    if "android" in lower_blob or any("android" in (e.get("path") or "").lower() for e in entries):
-        caps.append("android.appium")
-    if "ios" in lower_blob:
-        caps.extend(["ios.wda-direct", "ios.appium"])
-    if any(p.endswith((".tc.yaml", ".ts.yaml")) for _, p in iter_project_files(root)):
-        if "web.selenium" not in caps:
-            caps.append("web.selenium")
-    if not caps:
-        caps = ["web.selenium"]
 
     version = (artifact_version or "").strip() or datetime.now(timezone.utc).strftime(
         "%Y.%m.%d.%H%M%S"
     )
     # Intent Binding 约定路径；有文件或目录时声明，便于 Runner 定位
     bindings_dir = Path(root) / "bindings"
-    has_bindings = bindings_dir.is_dir() and any(bindings_dir.glob("*.json"))
-    logical_ids = sorted(
-        {
-            str(item.get("logical_case_id") or "").strip()
-            for item in case_index
-            if str(item.get("logical_case_id") or "").strip()
-        }
-    )
-    missing_binding: list[str] = []
-    for cid in logical_ids:
-        safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in cid)[:120]
-        if not (bindings_dir / f"{safe}.json").is_file():
-            missing_binding.append(cid)
-    binding_file_count = (
-        len(list(bindings_dir.glob("*.json"))) if bindings_dir.is_dir() else 0
-    )
+    logical_ids = sorted({item["logical_case_id"] for item in case_index if item.get("logical_case_id")})
+    binding_file_count = sum(1 for path in bindings_dir.glob("*.json") if path.is_file())
+    missing_binding = [cid for cid in logical_ids if not binding_path(root, cid).is_file()]
     out: dict[str, Any] = {
         "schema_version": "1.0",
         "artifact_id": "",  # 上传后由 Platform 分配
@@ -144,28 +149,28 @@ def build_artifact_manifest(
         "created_from_revision": uuid.uuid4().hex,
         "git_commit": _try_git_commit(root),
         "required_runtime_version": required_runtime_version or "0.1.0",
-        "required_capabilities": caps,
+        "required_capabilities": sorted(capabilities),
         "entry_paths": [e.get("path") or "" for e in entries if e.get("path")],
         "case_index": case_index,
         "change_summary": change_summary or "",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    if has_bindings or bindings_dir.is_dir():
+    if bindings_dir.is_dir():
         out["bindings_glob"] = "bindings/*.json"
     if logical_ids:
-        if missing_binding:
-            hint = (
-                "部分 logical_case 尚无 Binding 文件；云端将依赖运行时解析/自愈。"
-                "建议 IDE 本地跑通后再打包上传。"
-            )
-        elif binding_file_count == 0:
-            hint = "含 Intent 用例但无 bindings；批跑将纯靠运行时解析。"
+        if incomplete:
+            hint = f"当前版本有 {bound_total}/{intent_total} 个意图步骤具备已确认绑定，其余步骤需要验证。"
+        elif intent_total:
+            hint = f"当前版本的 {intent_total} 个意图步骤均有已确认绑定。"
         else:
-            hint = "Intent Binding 已随制品打包。"
+            hint = "该制品的逻辑用例没有启用的意图步骤。"
         out["intent_readiness"] = {
             "logical_case_count": len(logical_ids),
             "binding_file_count": binding_file_count,
             "missing_binding_case_ids": missing_binding[:50],
+            "incomplete_binding_case_ids": sorted(incomplete)[:50],
+            "intent_step_count": intent_total,
+            "bound_intent_step_count": bound_total,
             "hint": hint,
         }
     return out

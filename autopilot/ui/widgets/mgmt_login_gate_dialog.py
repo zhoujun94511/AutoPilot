@@ -614,7 +614,19 @@ class MgmtLoginGateDialog(QDialog):
     def _finish_login(self, project_id: str = "") -> None:
         from ...runtime import settings
 
-        settings.set_mc_project_id((project_id or "").strip())
+        pid = (project_id or "").strip()
+        settings.set_mc_project_id(pid)
+        if hasattr(settings, "set_mc_org_id"):
+            selected_org = ""
+            if pid:
+                for p in self._projects:
+                    if str((p or {}).get("id") or "").strip() == pid:
+                        selected_org = str((p or {}).get("org_id") or "").strip()
+                        break
+            if selected_org:
+                settings.set_mc_org_id(selected_org)
+            elif not pid:
+                settings.set_mc_org_id("")
         self._ok = True
         self.accept()
 
@@ -646,7 +658,7 @@ class MgmtLoginGateDialog(QDialog):
         if self._busy:
             return
         from ...mgmt import login_and_persist, mgmt_error_message
-        from ...mgmt.client import MgmtClient
+        from ...mgmt.client import MgmtClient, MgmtClientError
         from ...mgmt.project_context import fetch_visible_projects, resolve_login_project
         from ...runtime import settings
         from ..mgmt_http_worker import MgmtHttpWorker
@@ -675,6 +687,21 @@ class MgmtLoginGateDialog(QDialog):
             client = MgmtClient(url, jwt=settings.mc_jwt())
             try:
                 return fetch_visible_projects(client)
+            except MgmtClientError as exc:
+                stored_org = (
+                    settings.mc_org_id() if hasattr(settings, "mc_org_id") else ""
+                )
+                if int(getattr(exc, "status_code", 0) or 0) == 403 and (
+                    stored_org or "无权访问该组织" in str(exc)
+                ):
+                    if hasattr(settings, "set_mc_org_id"):
+                        settings.set_mc_org_id("")
+                    retry_client = MgmtClient(url, jwt=settings.mc_jwt(), org_id="")
+                    try:
+                        return fetch_visible_projects(retry_client)
+                    finally:
+                        retry_client.close()
+                raise
             finally:
                 client.close()
 
@@ -701,6 +728,7 @@ class MgmtLoginGateDialog(QDialog):
             return
 
         projects = list(out or [])
+        self._projects = projects
         self._logged_in_user = username
         try:
             project_id, need_picker = resolve_login_project(projects)

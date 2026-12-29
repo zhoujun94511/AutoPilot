@@ -34,6 +34,10 @@ def _using(by: str) -> str:
     return _BY_TO_USING.get(str(by).lower(), "xpath")
 
 
+class UnsupportedWdaCommand(KeywordError):
+    """WDA explicitly reported a command it cannot perform."""
+
+
 # noinspection PyProtectedMember
 class WdaElement:
     """WDA 元素句柄，暴露 mobile 关键字常用的元素方法（与 WdaClient 同模块、有意紧耦合）。"""
@@ -111,9 +115,17 @@ class WdaClient:
     def set_recover(self, fn: Callable[[], None]) -> None:
         self._recovery.recover = fn
 
-    def _request(self, method: str, path: str, *, json_body: Optional[dict] = None,
-                 retry: bool = True, timeout: Optional[float] = None) -> Any:
-        sp = self._sp(path)
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Optional[dict] = None,
+        retry: bool = True,
+        timeout: Optional[float] = None,
+        rooted: bool = False,
+    ) -> Any:
+        sp = path if rooted else self._sp(path)
         extra: dict[str, Any] = {}
         if timeout is not None:
             extra["timeout"] = timeout
@@ -130,7 +142,12 @@ class WdaClient:
         except KeywordError as e:
             if retry and self._recovery.maybe_recover(e):
                 return self._request(
-                    method, path, json_body=json_body, retry=False, timeout=timeout,
+                    method,
+                    path,
+                    json_body=json_body,
+                    retry=False,
+                    timeout=timeout,
+                    rooted=rooted,
                 )
             raise
 
@@ -142,6 +159,8 @@ class WdaClient:
             val = data["value"]
             if isinstance(val, dict) and val.get("error"):
                 msg = f"{val.get('error')}: {val.get('message', '')}"
+                if val.get("error") in {"unknown command", "unknown method", "unsupported operation"}:
+                    raise UnsupportedWdaCommand(f"WDA 错误: {msg}")
                 if is_session_lost_error(msg):
                     raise KeywordError(f"WDA session 失效: {msg}")
                 raise KeywordError(f"WDA 错误: {msg}")
@@ -281,6 +300,19 @@ class WdaClient:
             body["name"] = button_label
         self._post("/alert/dismiss", body)
 
+    def alert_buttons(self) -> list:
+        """当前系统弹窗按钮文案；无弹窗时返回空列表。"""
+        try:
+            val = self._get("/wda/alert/buttons")
+        except KeywordError:
+            try:
+                val = self._get("/alert/buttons")
+            except KeywordError:
+                return []
+        if isinstance(val, list):
+            return [str(item) for item in val]
+        return []
+
     def delete_session(self) -> None:
         if self.session_id:
             # noinspection PyBroadException
@@ -289,6 +321,15 @@ class WdaClient:
             except Exception:
                 pass
             self.session_id = None
+
+    def close(self) -> None:
+        """结束远端会话并关闭底层 HTTP 连接池。"""
+        self.delete_session()
+        # noinspection PyBroadException
+        try:
+            self._http.close()
+        except Exception:
+            pass
 
     def recreate_session(self) -> str:
         """按上次 caps 重建 session（session 失效恢复用）。"""
@@ -400,7 +441,7 @@ class WdaClient:
         """硬件键：home / volumeUp / volumeDown / snapshot 等（WDA /wda/pressButton）。
 
         按键是瞬时 RPC：成功几百毫秒内返回，失败也会马上报错。
-        跟客户端默认超时脱钩，避免 WDA 无响应时用例空等。
+        跟客户端 15s 默认超时脱钩，避免 WDA 无响应时底栏空等。
         """
         self._post("/wda/pressButton", {"name": name}, timeout=3.0)
 
@@ -411,10 +452,12 @@ class WdaClient:
             self._post("/wda/keys", {"value": ["\ue003"]})
 
     def lock(self) -> None:
-        self._post("/wda/lock", {})
+        # 对齐 WebAppFlaskauto-iOS WDAController.lock：顶层 POST /wda/lock，
+        # 不走 /session/{id} 前缀；超时与 Flask httpx.Client(timeout=15) 一致。
+        self._request("POST", "/wda/lock", json_body={}, timeout=15.0, rooted=True)
 
     def unlock(self) -> None:
-        self._post("/wda/unlock", {})
+        self._request("POST", "/wda/unlock", json_body={}, timeout=15.0, rooted=True)
 
     def locked(self) -> bool:
         return bool(self._get("/wda/locked"))
@@ -432,7 +475,8 @@ class WdaClient:
         self._post("/wda/setPasteboard", {"content": b64, "contentType": "plaintext"})
 
     def home(self) -> None:
-        self._http.post(f"{self.base_url}/wda/homescreen")
+        # 对齐 WebAppFlaskauto-iOS：/wda/homescreen 在部分 WDA 上 500，pressButton 更稳。
+        self.press_button("home")
 
 
 class _WdaSwitchTo:
@@ -563,7 +607,7 @@ class WdaDriver:
         return self._c.source()
 
     def quit(self) -> None:
-        self._c.delete_session()
+        self._c.close()
 
     def _unsupported(self, name: str):
         raise KeywordError(f"iOS 直连 WDA 后端不支持该操作: {name}（Android 专有/Appium 专有）")

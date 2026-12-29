@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import json
 import os
 import sys
@@ -17,7 +19,7 @@ except Exception:
     pass
 
 
-def test_flatten_and_self_diff() -> bool:
+def test_flatten_and_self_diff() -> None:
     from autopilot.mobile.ios.parity_report import diff_step_maps, flatten_run_steps
 
     run = {
@@ -34,10 +36,10 @@ def test_flatten_and_self_diff() -> bool:
     res = diff_step_maps(flat, flat, left_label="a", right_label="b")
     ok = ok and res.ok and res.compared == 2
     print("parity flatten self-diff:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_normalize_fail_equivalence() -> bool:
+def test_normalize_fail_equivalence() -> None:
     from autopilot.mobile.ios.parity_report import diff_step_maps, flatten_run_steps, normalize_step_status
 
     ok = normalize_step_status("NOIMPL") == "FAIL" and normalize_step_status("PASS") == "PASS"
@@ -50,10 +52,10 @@ def test_normalize_fail_equivalence() -> bool:
     res = diff_step_maps(left, right)
     ok = ok and res.ok
     print("parity FAIL≈NOIMPL:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_driver_device_info_via_wda_status() -> bool:
+def test_driver_device_info_via_wda_status() -> None:
     from autopilot.mobile.ios.device_info import driver_device_info
 
     drv = MagicMock(spec=[])
@@ -69,10 +71,10 @@ def test_driver_device_info_via_wda_status() -> bool:
         info = driver_device_info(drv)
     ok = info.get("ip") == "10.0.0.1" and info.get("version") == "18.6.2"
     print("driver_device_info Appium/WDA status:", "OK" if ok else f"FAIL {info}")
-    return ok
+    assert ok
 
 
-def test_diff_cli_validate_only() -> bool:
+def test_diff_cli_validate_only() -> None:
     import subprocess
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -83,10 +85,10 @@ def test_diff_cli_validate_only() -> bool:
     )
     ok = proc.returncode == 0 and "OK" in proc.stdout
     print("ios_parity_diff --validate-only:", "OK" if ok else f"FAIL rc={proc.returncode}")
-    return ok
+    assert ok
 
 
-def test_diff_reports_file() -> bool:
+def test_diff_reports_file() -> None:
     from autopilot.mobile.ios.parity_report import diff_parity_reports, load_parity_report
 
     left = {
@@ -110,19 +112,11 @@ def test_diff_reports_file() -> bool:
         res = diff_parity_reports(load_parity_report(lp), load_parity_report(rp))
     ok = res.ok and res.compared == 2
     print("diff_parity_reports files:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_flatten_and_self_diff(),
-        test_normalize_fail_equivalence(),
-        test_driver_device_info_via_wda_status(),
-        test_diff_cli_validate_only(),
-        test_diff_reports_file(),
-    ])
-    print("\n总结:", "OK" if ok else "FAIL")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

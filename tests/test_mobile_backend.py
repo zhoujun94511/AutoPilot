@@ -3,6 +3,8 @@
 验证：按 平台×宿主系统 选后端；WDA 定位映射 / session 路径前缀 / 不支持方法兜底。
 """
 
+import pytest
+
 import os
 import sys
 
@@ -19,7 +21,7 @@ from autopilot.keywords.mobile import wda_client as wc
 from autopilot.keywords.registry import KeywordError
 
 
-def test_backend_selection() -> bool:
+def test_backend_selection() -> None:
     os.environ.pop("IOS_BACKEND", None)
     cases = {
         ("Android", "windows"): "appium",
@@ -36,10 +38,10 @@ def test_backend_selection() -> bool:
     os.environ.pop("IOS_BACKEND", None)
     ok = ok and forced
     print("后端分支(平台×宿主):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_appium_manager_server_bootstrap() -> bool:
+def test_appium_manager_server_bootstrap() -> None:
     """本地地址走 acquire/stop_local_appium；远程地址只标记 running、不拉起本机进程。"""
     from unittest.mock import patch
 
@@ -84,10 +86,10 @@ def test_appium_manager_server_bootstrap() -> bool:
         ]
     ok = local_ok and stop_ok and remote_ok
     print("AppiumManager start_server(local ensure / remote skip):", "OK" if ok else "FAIL", calls)
-    return ok
+    assert ok
 
 
-def test_wda_using_and_path() -> bool:
+def test_wda_using_and_path() -> None:
     ok_using = (wc._using("xpath") == "xpath" and wc._using("name") == "name"
                 and wc._using("accessibility id") == "accessibility id"
                 and wc._using("class name") == "class name"
@@ -100,10 +102,10 @@ def test_wda_using_and_path() -> bool:
     sess_top = c._sp("/session") == "/session"
     ok = ok_using and top and no_sess and with_sess and sess_top
     print("WDA 定位映射 + session 路径:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_wda_driver_unsupported() -> bool:
+def test_wda_driver_unsupported() -> None:
     drv = wc.WdaDriver(wc.WdaClient("http://127.0.0.1:8100"))
     raised = False
     try:
@@ -112,55 +114,49 @@ def test_wda_driver_unsupported() -> bool:
         raised = True
     ok = raised and drv.capabilities["platformName"] == "iOS"
     print("WDA driver 不支持方法兜底:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_wda_tap_swipe_deviceinfo() -> bool:
+def test_wda_tap_swipe_deviceinfo() -> None:
     """真机实测修复的回归（脱机）：iOS WDA 的 tap/swipe 走 /actions、device_info 解析 /status，
     且 _tap_xy 在 WDA 上回退到 driver.tap（原先误用 execute_script 而失败）。"""
-    try:
-        c = wc.WdaClient("http://127.0.0.1:8100")
-        posts = []
-        c._post = lambda path, body: posts.append((path, body))   # 截获，不联网
-        c.status = lambda: {"os": {"name": "iOS", "version": "17.1", "sdkVersion": "17.0"},
-                            "device": "iphone", "ios": {"ip": "1.2.3.4"}, "build": {"version": "5.0"}}
-        drv = wc.WdaDriver(c)
-        info = drv.device_info()
-        di_ok = (info["version"] == "17.1" and info["platformVersion"] == "17.1"
-                 and info["model"] == "iphone" and info["os"] == "iOS" and info["ip"] == "1.2.3.4")
-        drv.swipe(0, 0, 100, 200, 500)
-        seq = posts[-1][1]["actions"][0]["actions"]
-        sw_ok = (posts[-1][0] == "/actions"
-                 and any(a.get("x") == 100 and a.get("y") == 200 for a in seq)
-                 and any(a["type"] == "pointerDown" for a in seq))
-        # long_press → /actions 带 pause(=duration)
-        drv.long_press(1, 2, 700)
-        lp_seq = posts[-1][1]["actions"][0]["actions"]
-        lp_ok = (posts[-1][0] == "/actions"
-                 and any(a["type"] == "pause" and a.get("duration") == 700 for a in lp_seq))
-        # _tap_xy/_long_press_xy 回退链：WdaDriver 上 ActionBuilder/execute_script 失败 → 落到原生 → /actions
-        from autopilot.keywords.mobile.session import _tap_xy, _long_press_xy
-        posts.clear()
-        _tap_xy(drv, 5, 6)
-        _long_press_xy(drv, 7, 8, 600)
-        fallback_ok = len([p for p, _ in posts if p == "/actions"]) >= 2
-        # WdaElement.rect/location/size（供偏移点击/按 locator 长按算坐标）
-        c._get = lambda path: {"x": 10, "y": 20, "width": 100, "height": 40} if path.endswith("/rect") else None
-        el = wc.WdaElement(c, "E1")
-        el_ok = (el.rect == {"x": 10, "y": 20, "width": 100, "height": 40}
-                 and el.location == {"x": 10, "y": 20} and el.size == {"width": 100, "height": 40}
-                 and el.is_selected() is False)   # /selected 端点(本桩返 None→False)
-        ok = di_ok and sw_ok and lp_ok and fallback_ok and el_ok
-    except Exception as e:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        print("WDA tap/swipe/deviceinfo 回归: ⏭ 跳过(", e, ")")
-        return True
+    c = wc.WdaClient("http://127.0.0.1:8100")
+    posts = []
+    c._post = lambda path, body: posts.append((path, body))   # 截获，不联网
+    c.status = lambda: {"os": {"name": "iOS", "version": "17.1", "sdkVersion": "17.0"},
+                        "device": "iphone", "ios": {"ip": "1.2.3.4"}, "build": {"version": "5.0"}}
+    drv = wc.WdaDriver(c)
+    info = drv.device_info()
+    di_ok = (info["version"] == "17.1" and info["platformVersion"] == "17.1"
+             and info["model"] == "iphone" and info["os"] == "iOS" and info["ip"] == "1.2.3.4")
+    drv.swipe(0, 0, 100, 200, 500)
+    seq = posts[-1][1]["actions"][0]["actions"]
+    sw_ok = (posts[-1][0] == "/actions"
+             and any(a.get("x") == 100 and a.get("y") == 200 for a in seq)
+             and any(a["type"] == "pointerDown" for a in seq))
+    # long_press → /actions 带 pause(=duration)
+    drv.long_press(1, 2, 700)
+    lp_seq = posts[-1][1]["actions"][0]["actions"]
+    lp_ok = (posts[-1][0] == "/actions"
+             and any(a["type"] == "pause" and a.get("duration") == 700 for a in lp_seq))
+    # _tap_xy/_long_press_xy 回退链：WdaDriver 上 ActionBuilder/execute_script 失败 → 落到原生 → /actions
+    from autopilot.keywords.mobile.session import _tap_xy, _long_press_xy
+    posts.clear()
+    _tap_xy(drv, 5, 6)
+    _long_press_xy(drv, 7, 8, 600)
+    fallback_ok = len([p for p, _ in posts if p == "/actions"]) >= 2
+    # WdaElement.rect/location/size（供偏移点击/按 locator 长按算坐标）
+    c._get = lambda path: {"x": 10, "y": 20, "width": 100, "height": 40} if path.endswith("/rect") else None
+    el = wc.WdaElement(c, "E1")
+    el_ok = (el.rect == {"x": 10, "y": 20, "width": 100, "height": 40}
+             and el.location == {"x": 10, "y": 20} and el.size == {"width": 100, "height": 40}
+             and el.is_selected() is False)   # /selected 端点(本桩返 None→False)
+    ok = di_ok and sw_ok and lp_ok and fallback_ok and el_ok
     print("WDA tap/swipe/deviceinfo(真机修复脱机回归):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_wda_reuse_by_udid() -> bool:
+def test_wda_reuse_by_udid() -> None:
     """D1：WDA 仅在「存活 且 同一设备」时复用；换设备/不同 udid 必须回收重建。
 
     用真实判定分支，仅打桩重活（prepare/WdaClient），记录每次为哪台设备准备。"""
@@ -231,46 +227,41 @@ def test_wda_reuse_by_udid() -> bool:
         (ib.IosDevicePrep, ib.wda_alive, ib.is_port_listening, ib.kill_listeners,
          wcmod.WdaClient, wcmod.WdaDriver) = orig
     print("WDA 按 udid 复用/换机重建(D1):", "✅" if ok else "❌", (prepared, stopped))
-    return ok
+    assert ok
 
 
-def test_map_platform_locator() -> bool:
+def test_map_platform_locator() -> None:
     """对象库元素按平台绑定定位符(对标 @AndroidFindBy/@iOSXCUITFindBy)：
     序列化往返保留；resolve 按当前会话平台优先取对应套，无会话回退通用。"""
-    try:
-        import types
-        from autopilot.model.mapfile import MapFile, MapElement, Locator
-        from autopilot.keywords.context import ExecutionContext
-        from autopilot.model import serializer
-        el = MapElement(name="loginBtn",
-                        locator=Locator(type="XPATH", value="//common"),
-                        locators_by_platform={"android": Locator(type="ID", value="and_id"),
-                                              "ios": Locator(type="NAME", value="ios_name")})
-        mf = MapFile(name="M", elements=[el])
-        # 序列化往返
-        rt = serializer.dict_to_mapfile(serializer.mapfile_to_dict(mf)).find("loginBtn")
-        rt_ok = (rt.locators_by_platform["android"].value == "and_id"
-                 and rt.locators_by_platform["ios"].value == "ios_name"
-                 and rt.locator.value == "//common")
-        # 按平台解析
-        ctx = ExecutionContext(); ctx.register_map(mf)
-        ctx.appium = types.SimpleNamespace(platform="android")
-        a = ctx.resolve_locator("map::M::loginBtn")
-        ctx.appium = types.SimpleNamespace(platform="ios")
-        i = ctx.resolve_locator("map::M::loginBtn")
-        ctx.appium = None                              # 无会话 → 通用
-        d = ctx.resolve_locator("map::M::loginBtn")
-        ok = (rt_ok and a.type == "ID" and a.value == "and_id"
-              and i.type == "NAME" and i.value == "ios_name" and d.value == "//common")
-    except Exception as e:  # noqa: BLE001
-        import traceback; traceback.print_exc()
-        print("对象库按平台定位符: ⏭ 跳过(", e, ")")
-        return True
+    import types
+    from autopilot.model.mapfile import MapFile, MapElement, Locator
+    from autopilot.keywords.context import ExecutionContext
+    from autopilot.model import serializer
+    el = MapElement(name="loginBtn",
+                    locator=Locator(type="XPATH", value="//common"),
+                    locators_by_platform={"android": Locator(type="ID", value="and_id"),
+                                          "ios": Locator(type="NAME", value="ios_name")})
+    mf = MapFile(name="M", elements=[el])
+    # 序列化往返
+    rt = serializer.dict_to_mapfile(serializer.mapfile_to_dict(mf)).find("loginBtn")
+    rt_ok = (rt.locators_by_platform["android"].value == "and_id"
+             and rt.locators_by_platform["ios"].value == "ios_name"
+             and rt.locator.value == "//common")
+    # 按平台解析
+    ctx = ExecutionContext(); ctx.register_map(mf)
+    ctx.appium = types.SimpleNamespace(platform="android")
+    a = ctx.resolve_locator("map::M::loginBtn")
+    ctx.appium = types.SimpleNamespace(platform="ios")
+    i = ctx.resolve_locator("map::M::loginBtn")
+    ctx.appium = None                              # 无会话 → 通用
+    d = ctx.resolve_locator("map::M::loginBtn")
+    ok = (rt_ok and a.type == "ID" and a.value == "and_id"
+          and i.type == "NAME" and i.value == "ios_name" and d.value == "//common")
     print("对象库按平台绑定定位符(往返/android/ios/回退通用):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_resolve_apk_path() -> bool:
+def test_resolve_apk_path() -> None:
     """安装关键字预检：目录自动取唯一 apk；后缀/存在/空 校验给中文可操作错误(不再直丢 adb)。"""
     import tempfile
     from autopilot.keywords.mobile.session import _resolve_apk_path
@@ -289,10 +280,10 @@ def test_resolve_apk_path() -> bool:
             except KeywordError:
                 pass
     print("安装路径预检(目录取apk/后缀/存在/空 校验):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_find_element_wait() -> bool:
+def test_find_element_wait() -> None:
     """find_element 显式等待：timeout 内元素晚出现会重试到成功；一直没有则超时抛错；
     timeout 归一(空/非法→默认30s，'0'→不等)。"""
     import types
@@ -335,10 +326,10 @@ def test_find_element_wait() -> bool:
         raised = True
     ok = tw and retry_ok and raised
     print("find_element 显式等待(重试/超时/归一):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_mobile_timeout_threaded() -> bool:
+def test_mobile_timeout_threaded() -> None:
     """8 个元素类关键字都已接入 timeout 形参（不再被 **_kw 吞掉、能透传给 find_element）。"""
     import inspect
     from autopilot.keywords.registry import REGISTRY
@@ -351,10 +342,10 @@ def test_mobile_timeout_threaded() -> bool:
                or "timeout" not in inspect.signature(REGISTRY[kid].func).parameters]
     ok = not missing
     print("mobile timeout 透传(9个关键字接入形参):", "✅" if ok else "❌", missing)
-    return ok
+    assert ok
 
 
-def test_text_clear_password() -> bool:
+def test_text_clear_password() -> None:
     """text_clear：普通框走 clear()；isPassword=true 时按 times 次删除键(keycode 67)清空。"""
     import types
     from autopilot.keywords.mobile.element import text_clear
@@ -398,10 +389,10 @@ def test_text_clear_password() -> bool:
     norm_ok = cleared["n"] == 1
     ok = pw_ok and norm_ok
     print("text_clear 密码框删除(按键×times/普通clear):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_intent_to_miniprogram() -> bool:
+def test_intent_to_miniprogram() -> None:
     """intentToMiniProgram：run_adb 参数化 am start VIEW -d；空/非法则报错。"""
     import types
     from autopilot.keywords.mobile import session as sess
@@ -434,10 +425,10 @@ def test_intent_to_miniprogram() -> bool:
     finally:
         sess.run_adb = orig
     print("intentToMiniProgram(adb VIEW跳转/空报错):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_toast_verify() -> bool:
+def test_toast_verify() -> None:
     """toast_verify：page_source 含目标文本→通过；超时未见→抛。"""
     import types
     from autopilot.keywords.mobile.misc import toast_verify
@@ -458,10 +449,10 @@ def test_toast_verify() -> bool:
         miss = True
     ok = hit and miss
     print("toast_verify(命中/超时抛):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_comm_action_touch() -> bool:
+def test_comm_action_touch() -> None:
     """九宫格：坐标按 count 递增，给 resolution 时等比缩放到实际屏幕(走 swipe 兜底验证)。"""
     import types
     from autopilot.keywords.mobile.session import comm_action_touch
@@ -482,10 +473,10 @@ def test_comm_action_touch() -> bool:
     # 期望点(缩放后)：(20,40)(30,50)(40,60) → 两段 swipe
     ok = swipes == [(20, 40, 30, 50), (30, 50, 40, 60)]
     print("commActionTouch(递增/缩放/连段):", "✅" if ok else "❌", swipes)
-    return ok
+    assert ok
 
 
-def test_install_ime() -> bool:
+def test_install_ime() -> None:
     """内置输入法安装：装 apk→解析包名→从 ime list -a 挑组件→enable+set；apk 缺失报错。"""
     import types
     from autopilot.keywords.mobile import session as sess
@@ -528,10 +519,10 @@ def test_install_ime() -> bool:
         sess.run_adb, sess.adb_shell = orig_run, orig_shell
         apkmod.parse_apk = orig_parse
     print("installIme(装+解析+enable/set+缺失报错):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_install_keepdata() -> bool:
+def test_install_keepdata() -> None:
     """启动被测应用 keepData：否+已装→先卸载再全新装；是+已装→覆盖重装(-r)；未装→直接装。"""
     import types
     from autopilot.keywords.mobile import session as sess
@@ -577,10 +568,10 @@ def test_install_keepdata() -> bool:
         (sess.run_adb, xapkmod.run_adb, sess._app_installed, sess._serial,
          sess._resolve_apk_path, sess.get_manager, apkmod.parse_apk) = saved
     print("install keepData(否卸载重装/是覆盖/未装直装):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_install_keepdata_ios() -> bool:
+def test_install_keepdata_ios() -> None:
     """iOS：已装则先卸载再装；未装则直接装。"""
     import types
     from autopilot.keywords.mobile import session as sess
@@ -625,10 +616,10 @@ def test_install_keepdata_ios() -> bool:
          sess._resolve_ipa_path, sess.get_manager,
          ipamod.parse_ipa, sess._serial) = saved
     print("install keepData(iOS 已装先卸/未装直装):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_install_open_device_by_platform() -> bool:
+def test_install_open_device_by_platform() -> None:
     """mobile_app_install_and_open passes the platform-matched UDID to install and create."""
     import types
     from autopilot.keywords.mobile import session as sess
@@ -684,10 +675,10 @@ def test_install_open_device_by_platform() -> bool:
          sess._ios_uninstall_app, sess.ios_install_app, sess._resolve_ipa_path,
          ipamod.parse_ipa) = saved
     print("install_and_open platform UDID:", "OK" if ok else "FAIL", calls)
-    return ok
+    assert ok
 
 
-def test_unicode_keyboard_caps() -> bool:
+def test_unicode_keyboard_caps() -> None:
     """开关控制 Android 会话自动并入 unicodeKeyboard/resetKeyboard；iOS/关时不加；显式不覆盖。"""
     import os as _os
     from autopilot.keywords.mobile.driver import AppiumManager
@@ -716,10 +707,10 @@ def test_unicode_keyboard_caps() -> bool:
         else:
             _os.environ[key] = prev
     print("unicodeKeyboard 开关(开/关/iOS/显式不覆盖):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_browser_open_caps() -> bool:
+def test_browser_open_caps() -> None:
     """打开手机浏览器：无会话时用 browserName cap 建会话；已有会话则复用不重建。"""
     from autopilot.keywords.mobile import session as sess
     from autopilot.keywords.context import ExecutionContext
@@ -755,10 +746,10 @@ def test_browser_open_caps() -> bool:
     finally:
         sess.get_manager = orig
     print("browser_open(browserName建会话/复用):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_mobile_device_by_platform_start() -> bool:
+def test_mobile_device_by_platform_start() -> None:
     """mobile_app_start picks the UDID that matches its platform."""
     from autopilot.keywords.mobile import session as sess
     from autopilot.keywords.context import ExecutionContext
@@ -794,10 +785,10 @@ def test_mobile_device_by_platform_start() -> bool:
     finally:
         sess.get_manager = orig
     print("mobile_app_start platform UDID:", "OK" if ok else "FAIL", calls)
-    return ok
+    assert ok
 
 
-def test_run_cases_device_by_case_platform() -> bool:
+def test_run_cases_device_by_case_platform() -> None:
     """run_cases injects the matching UDID for each testcase platform."""
     from autopilot.engine import run_cases
     from autopilot.model.testcase import TestCase, Step, ParamValue
@@ -843,10 +834,10 @@ def test_run_cases_device_by_case_platform() -> bool:
     finally:
         sess.get_manager = orig
     print("run_cases platform UDID:", "OK" if ok else "FAIL", calls)
-    return ok
+    assert ok
 
 
-def test_deviceinfo_getprop_fallback() -> bool:
+def test_deviceinfo_getprop_fallback() -> None:
     """deviceInfo 未知项按原始 getprop 键兜底取值；连原始键也空才抛。"""
     from autopilot.keywords.mobile import misc as mm
     from autopilot.keywords.context import ExecutionContext
@@ -869,10 +860,10 @@ def test_deviceinfo_getprop_fallback() -> bool:
     finally:
         mm.adb_shell, mm._serial = orig_shell, orig_serial
     print("deviceInfo(未知项getprop兜底/空则抛):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_ios_install_app_backend() -> bool:
+def test_ios_install_app_backend() -> None:
     """_ios_install_app：pymobiledevice3 失败时回退 go-ios，并返回后端标识。"""
     from autopilot.keywords.mobile import session as sess
     from autopilot.mobile import ipa as ipamod
@@ -899,10 +890,10 @@ def test_ios_install_app_backend() -> bool:
         ib.available = saved_avail
         ib.install_app = saved_install
     print("_ios_install_app(pmd3→go-ios 回退):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_app_adb_uninstall() -> bool:
+def test_app_adb_uninstall() -> None:
     """卸载移动应用：Android 走 adb pm uninstall；iOS 走 _ios_uninstall_app。"""
     from autopilot.keywords.mobile import session as sess
     from autopilot.keywords.context import ExecutionContext
@@ -937,10 +928,10 @@ def test_app_adb_uninstall() -> bool:
         (sess.run_adb, sess._ios_uninstall_app, sess._serial,
          sess._device_for_platform) = saved
     print("app_adb_uninstall(Android/iOS分支):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_sync_manager_ports_from_ctx() -> bool:
+def test_sync_manager_ports_from_ctx() -> None:
     """get_manager 从 ctx 同步 __wda_local_port__ 等到 AppiumManager。"""
     from autopilot.keywords.context import ExecutionContext
     from autopilot.keywords.mobile.driver import get_manager
@@ -950,10 +941,10 @@ def test_sync_manager_ports_from_ctx() -> bool:
     mgr = get_manager(ctx)
     ok = mgr._wda_port == 8102 and mgr._tunnel_port == 28120
     print("sync manager ports:", "OK" if ok else "FAIL", mgr._wda_port, mgr._tunnel_port)
-    return ok
+    assert ok
 
 
-def test_ios_find_strategies() -> bool:
+def test_ios_find_strategies() -> None:
     from autopilot.model.mapfile import Locator
     from autopilot.keywords.mobile.driver import _ios_find_strategies
 
@@ -970,10 +961,10 @@ def test_ios_find_strategies() -> bool:
     ok2 = (ps[0] == ("-ios predicate string", 'label == "Agree"')
            and ("link text", "label=Agree") in ps)
     print("predicate:: + link text:", "OK" if ok2 else "FAIL", ps)
-    return ok and ok2
+    assert ok and ok2
 
 
-def test_ios_find_strategies_backend_order() -> bool:
+def test_ios_find_strategies_backend_order() -> None:
     """Appium/WDA 分支策略顺序不同，且 Appium 路径无重复策略。"""
     from autopilot.model.mapfile import Locator
     from autopilot.keywords.mobile.driver import _ios_find_strategies
@@ -989,10 +980,10 @@ def test_ios_find_strategies_backend_order() -> bool:
     order_ok = wda_label < wda_acc and appium_acc < appium_label
     ok = no_dup and order_ok
     print("iOS 策略 backend 分支(无重复/顺序):", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_wda_session_launch_not_bundle_cap() -> bool:
+def test_wda_session_launch_not_bundle_cap() -> None:
     """会话 caps 不绑 bundleId，改由 launch_app 拉起（系统 Alert 可查）。"""
     from autopilot.keywords.mobile import driver as drv_mod
     from autopilot.keywords.mobile import wda_client as wcmod
@@ -1052,10 +1043,10 @@ def test_wda_session_launch_not_bundle_cap() -> bool:
         (ib.IosDevicePrep, ib.wda_alive, ib.is_port_listening, ib.kill_listeners,
          wcmod.WdaClient, wcmod.WdaDriver) = orig
     print("WDA session 不绑 bundleId + launch:", "OK" if ok else "FAIL", calls)
-    return ok
+    assert ok
 
 
-def test_ios_alert_helpers() -> bool:
+def test_ios_alert_helpers() -> None:
     from autopilot.keywords.mobile.driver import (
         extract_ios_button_label, _decode_xml_entities, ios_alert_locator_hint,
         try_ios_alert_click,
@@ -1139,10 +1130,10 @@ def test_ios_alert_helpers() -> bool:
         drv_mod.get_manager = orig
 
     print("iOS Alert API(真机路径):", "OK" if ok1 and ok2 and ok_hint and ok3 and ok4 and ok5 else "FAIL")
-    return ok1 and ok2 and ok_hint and ok3 and ok4 and ok5
+    assert ok1 and ok2 and ok_hint and ok3 and ok4 and ok5
 
 
-def test_ios_alert_weak_hint_budget() -> bool:
+def test_ios_alert_weak_hint_budget() -> None:
     """弱 Alert hint（@name Allow）不应占满 timeout，应保留 find 时间。"""
     from autopilot.keywords.mobile.driver import (
         ios_alert_strong_hint, ios_alert_wait_budget_ms,
@@ -1158,10 +1149,10 @@ def test_ios_alert_weak_hint_budget() -> bool:
         and ios_alert_wait_budget_ms(pred, 5000) == 5000
     )
     print("iOS Alert 弱 hint 预算:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_class_chain_locator_parse() -> bool:
+def test_class_chain_locator_parse() -> None:
     """class-chain:: 应解析为 CLASS_CHAIN 并由 driver 映射到 WDA class chain。"""
     from autopilot.keywords.context import ExecutionContext
     from autopilot.keywords.mobile.driver import _mobile_locator_to_by
@@ -1175,10 +1166,10 @@ def test_class_chain_locator_parse() -> bool:
             "-ios class chain", '**/XCUIElementTypeButton[`label == "OK"`]')
     )
     print("class-chain 解析:", "OK" if ok else "FAIL", getattr(loc, "type", None))
-    return ok
+    assert ok
 
 
-def test_ios_platform_helpers() -> bool:
+def test_ios_platform_helpers() -> None:
     ok = (
         mp.pretty_backend_name("wda") == "WDA-direct"
         and mp.ios_uses_appium_backend("wda") is False
@@ -1190,10 +1181,10 @@ def test_ios_platform_helpers() -> bool:
         and mp.ios_session_uses_wda("iOS", mode="appium") is False
     )
     print("platform UI helpers:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_appium_start_skip_ios_wda() -> bool:
+def test_appium_start_skip_ios_wda() -> None:
     """appium_start：iOS WDA-direct 跳过本机 Appium；Android / iOS+Appium 仍启动。"""
     from autopilot.keywords.mobile import session as sess
     from autopilot.keywords.context import ExecutionContext
@@ -1283,33 +1274,11 @@ def test_appium_start_skip_ios_wda() -> bool:
         sess.get_manager = orig
         ExecutionContext.log = orig_log
     print("appium_start skip iOS WDA:", "OK" if ok else "FAIL", f"wda_skip={wda_skip}")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_backend_selection(), test_appium_manager_server_bootstrap(),
-              test_wda_using_and_path(),
-              test_wda_driver_unsupported(), test_wda_tap_swipe_deviceinfo(),
-              test_map_platform_locator(), test_wda_reuse_by_udid(),
-              test_resolve_apk_path(), test_find_element_wait(),
-              test_mobile_timeout_threaded(), test_text_clear_password(),
-              test_intent_to_miniprogram(), test_toast_verify(),
-              test_comm_action_touch(), test_install_ime(),
-              test_install_open_device_by_platform(),
-              test_unicode_keyboard_caps(), test_browser_open_caps(),
-              test_mobile_device_by_platform_start(),
-              test_run_cases_device_by_case_platform(),
-              test_deviceinfo_getprop_fallback(), test_install_keepdata(),
-              test_ios_install_app_backend(), test_app_adb_uninstall(),
-              test_sync_manager_ports_from_ctx(), test_ios_find_strategies(),
-              test_ios_find_strategies_backend_order(),
-              test_ios_alert_weak_hint_budget(),
-              test_class_chain_locator_parse(),
-              test_ios_platform_helpers(),
-              test_appium_start_skip_ios_wda(),
-              test_wda_session_launch_not_bundle_cap(), test_ios_alert_helpers()])
-    print("\n总结:", "✅ 移动端后端分支全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

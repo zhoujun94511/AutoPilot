@@ -111,7 +111,7 @@ class MgmtRunnerWebMixin(_Base):
             from ...mgmt import MgmtClient
 
             # Operator 使用管理员预配的 Runner Token 直接登记，避免与 platform 来源冲突
-            with MgmtClient(settings.mc_server(), api_token=token) as runner_client:
+            with MgmtClient(settings.mc_server_url(), api_token=token) as runner_client:
                 runner_client.register_runner(
                     {
                         "runner_id": runner_id,
@@ -190,7 +190,7 @@ class MgmtRunnerWebMixin(_Base):
         if action == ACTION_EXCLUDE:
             add_exclude_udids(runner_id, {udid})
             self.console.log(
-                f"已从本机 Runner 上报摘除 {udid}，避免与{kind}抢会话",
+                f"本机 Runner 已暂停上报当前{kind}设备。",
                 "管理台",
             )
         return True
@@ -257,15 +257,23 @@ class MgmtRunnerWebMixin(_Base):
             self._mgmt_refresh_session_ui()
             return
         rid = proc.runner_id or "本机"
-        proc.stop()
-        self.console.log(f"已停止本机 Runner：{rid}", "管理台")
+        if self.mgmt_stop_local_runner_quiet():
+            self.console.log(f"已停止本机 Runner：{rid}", "管理台")
         self._mgmt_refresh_session_ui()
 
-    def mgmt_stop_local_runner_quiet(self) -> None:
+    def mgmt_stop_local_runner_quiet(self) -> bool:
         """关窗时静默停止，避免弹框。"""
         proc = getattr(self, "_local_runner", None)
-        if proc is not None:
-            proc.stop()
+        if proc is None or not proc.running:
+            return True
+        try:
+            if proc.stop():
+                return True
+        except OSError as exc:
+            self.console.log(f"停止本机 Runner 失败：{exc}", "管理台", "ERROR")
+            return False
+        self.console.log("本机 Runner 正在收尾，请稍后重试。", "管理台", "WARNING")
+        return False
 
     @staticmethod
     def _mgmt_web_base_url() -> str:

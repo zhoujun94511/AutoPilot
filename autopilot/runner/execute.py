@@ -11,7 +11,7 @@ import zipfile
 
 import httpx
 from datetime import datetime
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from .contract import JobOut, JobResultIn, JobStatus, ReportIndex, backends_ok
 from autopilot.runtime.job_log import JOB_LOG_ID
@@ -20,32 +20,59 @@ if TYPE_CHECKING:
     from .client import PlatformClient
 
 
+def _download_to_staging(
+    download: Callable[[str, str], str], resource_id: str, *, prefix: str
+) -> tuple[str, str]:
+    staging_dir = tempfile.mkdtemp(prefix=prefix)
+    try:
+        path = download(resource_id, staging_dir)
+    except BaseException:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    return path, staging_dir
+
+
 def _resolve_project_dir(
     job: JobOut, client: Optional[PlatformClient]
 ) -> tuple[str, Optional[str], Optional[str]]:
-    project_dir = (job.project_dir or "").strip()
-    if project_dir and os.path.isdir(project_dir):
-        return project_dir, None, None
-
     aid = (job.artifact_id or "").strip()
-    if aid and client is not None:
+    if aid:
+        if client is None:
+            return "", f"指定了制品 {aid}，但无法连接平台下载", None
         try:
-            dest = tempfile.mkdtemp(prefix=f"mc-art-{aid[:8]}-")
-            path = client.download_artifact(aid, dest)
+            path, dest = _download_to_staging(client.download_artifact, aid, prefix=f"mc-art-{aid[:8]}-")
             return path, None, dest
-        except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
+        except (OSError, RuntimeError, ValueError, httpx.HTTPError, zipfile.BadZipFile) as exc:
             return "", f"制品下载失败：{exc}", None
 
+    project_dir = (job.project_dir or "").strip()
     if project_dir:
+        if os.environ.get("MC_DISABLE_LOCAL_PROJECT_DIR", "").strip().lower() in ("1", "true", "yes", "on"):
+            return "", "Runner 已禁用裸本地 project_dir，请上传工程制品 artifact_id", None
+        sandbox_root = os.environ.get("MC_RUNNER_PROJECT_ROOT", "").strip()
+        if sandbox_root:
+            real_root = os.path.normcase(os.path.realpath(sandbox_root))
+            real_proj = os.path.normcase(os.path.realpath(project_dir))
+            try:
+                common = os.path.normcase(os.path.commonpath([real_root, real_proj]))
+            except ValueError:
+                common = ""
+            if common != real_root:
+                return "", f"工程目录超出 MC_RUNNER_PROJECT_ROOT 允许范围：{project_dir!r}", None
+        if os.path.isdir(project_dir):
+            return project_dir, None, None
         return "", f"工程目录不存在或不是目录：{project_dir!r}", None
     return "", "任务未提供可用的工程目录或制品 ID", None
 
 
 class _ListHandler(logging.Handler):
-    def __init__(self, job_id: str = "") -> None:
+    def __init__(self, job_id: str = "", flush=None) -> None:
         super().__init__(level=logging.INFO)
         self.lines: list[str] = []
         self._job_id = (job_id or "").strip()
+        self._flush = flush
+        self._flushed_upto = 0
+        self._last_flush = time.monotonic()
         self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -54,6 +81,23 @@ class _ListHandler(logging.Handler):
         try:
             self.lines.append(self.format(record))
         except (ValueError, TypeError, OSError, AttributeError, RuntimeError):
+            return
+        self.flush_incremental()
+
+    def flush_incremental(self, *, force: bool = False) -> None:
+        if self._flush is None:
+            return
+        pending = len(self.lines) - self._flushed_upto
+        if pending <= 0:
+            return
+        if not force and pending < 8 and (time.monotonic() - self._last_flush) < 2.0:
+            return
+        chunk = "\n".join(self.lines[self._flushed_upto :]) + "\n"
+        self._flushed_upto = len(self.lines)
+        self._last_flush = time.monotonic()
+        try:
+            self._flush(chunk)
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, httpx.HTTPError):
             pass
 
 
@@ -66,8 +110,7 @@ def _resolve_app_build_path(
     if client is None:
         return "", f"指定了应用构建 {bid}，但无法连接平台下载", None
     try:
-        dest = tempfile.mkdtemp(prefix=f"mc-app-{bid[:8]}-")
-        path = client.download_app_build(bid, dest)
+        path, dest = _download_to_staging(client.download_app_build, bid, prefix=f"mc-app-{bid[:8]}-")
         return path, None, dest
     except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
         return "", f"应用构建下载失败：{exc}", None
@@ -122,6 +165,25 @@ def _preflight_devices(job: JobOut) -> Optional[str]:
                 f"任务 backend_mode={job.backend_mode!r} platform={job.platform!r}"
             )
     return None
+
+
+def _make_log_flusher(job: JobOut, client: Optional["PlatformClient"]):
+    if client is None:
+        return None
+    fn = getattr(client, "append_job_log", None)
+    if not callable(fn):
+        return None
+    job_id = str(getattr(job, "id", "") or "")
+    if not job_id:
+        return None
+    runner_id = str(getattr(job, "runner_id", "") or "")
+    claimed_at = str(getattr(job, "claimed_at", "") or "")
+
+    def _flush(text: str) -> None:
+        claim = {"claimed_at": claimed_at} if claimed_at else {}
+        fn(job_id, runner_id, text, replace=False, **claim)
+
+    return _flush
 
 
 def execute_job(
@@ -256,7 +318,7 @@ def execute_job(
                 log="\n".join(lines) + "\n",
             )
 
-        handler = _ListHandler(str(job.id))
+        handler = _ListHandler(str(job.id), flush=_make_log_flusher(job, client))
         root = logging.getLogger()
         token = JOB_LOG_ID.set(str(job.id))
         root.addHandler(handler)
@@ -286,6 +348,7 @@ def execute_job(
                 log="\n".join(lines) + "\n",
             )
         finally:
+            handler.flush_incremental(force=True)
             root.removeHandler(handler)
             JOB_LOG_ID.reset(token)
 
@@ -330,11 +393,17 @@ def execute_job(
         # Deliver the HTML even if generating its JSON companion fails.
         cleanup.remove(report_tmp)
         failed = int(counts.get("failed", 0))
-        status = JobStatus.SUCCEEDED if failed == 0 else JobStatus.FAILED
+        total = int(counts.get("total", 0))
+        error = f"{failed} 个用例失败" if failed else None
+        if not total:
+            error = "没有执行任何用例，请检查工程目录和入口路径"
+        status = JobStatus.FAILED if error else JobStatus.SUCCEEDED
         summary = (
             f"{suite.name}: {counts.get('passed', 0)}/{counts.get('total', 0)} passed, "
             f"{suite.duration_ms}ms"
         )
+        if not total:
+            summary = f"{suite.name}: {error}"
         try:
             result_path = os.path.join(report_tmp, "result.json")
             try:
@@ -395,7 +464,7 @@ def execute_job(
         lines.append(f"[runner] done status={status.value} summary={summary}")
         return JobResultIn(
             status=status,
-            error=None if failed == 0 else f"{failed} 个用例失败",
+            error=error,
             report=ReportIndex(
                 report_path=os.path.abspath(out_path),
                 passed=int(counts.get("passed", 0)),

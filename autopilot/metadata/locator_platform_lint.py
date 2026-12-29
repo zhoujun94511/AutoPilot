@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import os
 import re
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from ..model.mapfile import Locator, MapFile
 
-from ..model.mapfile import IOS_APPIUM_SLOT, IOS_WDA_SLOT
+from ..model.mapfile import IOS_APPIUM_SLOT, IOS_WDA_SLOT, map_file_stem
 
 # iOS 用例中出现 Android 专有定位特征
 _IOS_CASE_ANDROID_HINTS: list[tuple[re.Pattern[str], str]] = [
@@ -105,8 +104,9 @@ def build_maps_index(maps: list["MapFile"] | None) -> dict[str, "MapFile"]:
             names.add(mf.name)
             if mf.name.endswith(".map"):
                 names.add(mf.name[:-4])
-        if mf.source_path:
-            names.add(os.path.splitext(os.path.basename(mf.source_path))[0])
+        file_name = map_file_stem(mf.source_path)
+        if file_name:
+            idx.setdefault(file_name.lower(), mf)
         for name in names:
             if name:
                 idx[name.lower()] = mf

@@ -5,6 +5,8 @@
 另测一个 .map 的 YAML round-trip。
 """
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -22,7 +24,7 @@ from autopilot.model.mapfile import MapFile, MapElement, Locator
 SAMPLE_TC = os.path.join(os.path.dirname(__file__), "sample", "login.tc")
 
 
-def test_testcase_roundtrip() -> bool:
+def test_testcase_roundtrip() -> None:
     tc = loader.load_testcase(SAMPLE_TC)
     d1 = serializer.testcase_to_dict(tc)
 
@@ -41,10 +43,10 @@ def test_testcase_roundtrip() -> bool:
     # 额外结构校验
     print(f"  case 步骤数: {len(tc2.case.steps)}  含嵌套条件子步骤: "
           f"{any(getattr(n,'children',[]) for n in tc2.case.steps)}")
-    return ok
+    assert ok
 
 
-def test_mapfile_roundtrip() -> bool:
+def test_mapfile_roundtrip() -> None:
     mf = MapFile(name="login")
     mf.elements = [
         MapElement(
@@ -69,14 +71,11 @@ def test_mapfile_roundtrip() -> bool:
     if not ok:
         print("  d1:", d1)
         print("  d2:", d2)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    results = [test_testcase_roundtrip(), test_mapfile_roundtrip()]
-    allok = all(results)
-    print("\n总结:", "✅ 全部通过" if allok else "❌ 存在失败")
-    return 0 if allok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

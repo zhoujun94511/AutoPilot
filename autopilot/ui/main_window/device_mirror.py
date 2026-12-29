@@ -15,7 +15,7 @@ from ...keywords.context import ExecutionContext
 from ...keywords.mobile.platform import host_os
 from ...runtime import settings
 from ...runtime.log import get_logger
-from ..errors import clean_driver_err
+from ..errors import clean_driver_err, mobile_dependency_error
 from ..widgets.inspector_panel import SnapshotWorker
 
 # 静态检查用 QMainWindow + 显式成员注解（避免循环导入丢属性）；运行时基类为 object。
@@ -66,6 +66,105 @@ class DeviceMirrorMixin(_Base):
         def _release_device_session(self, *, blocking: bool = False) -> None: ...
         def _ios_session_alive(self) -> bool: ...
         def _focus_right_view(self, name: str) -> None: ...
+
+    def _bind_sticky_mobile_ports(
+        self,
+        ctx: ExecutionContext,
+        udid: str,
+        plat: str,
+    ):
+        """按 UDID 粘滞分配独立端口族，避免检视/镜像与其它设备撞在 4723/8100/9100。"""
+        uid = (udid or "").strip()
+        plat_low = (plat or "").strip().lower()
+        if not uid or plat_low not in ("android", "ios"):
+            return None
+        from ...runtime.device_runtime import (
+            acquire_device_runtime,
+            peek_device_runtime,
+            release_device_runtime,
+        )
+
+        leased = str(ctx.get_var("__sticky_runtime_leased_udid__") or "").strip()
+        switched_udid = bool(leased and leased != uid)
+        if leased == uid:
+            rt = peek_device_runtime(uid) or acquire_device_runtime(uid, plat_low)
+        else:
+            if switched_udid:
+                release_device_runtime(leased)
+            rt = acquire_device_runtime(uid, plat_low)
+            ctx.set_var("__sticky_runtime_leased_udid__", uid)
+        if switched_udid or ctx.get_var("__device_udid__", None) in (None, ""):
+            ctx.set_var("__device_udid__", uid)
+        ps = rt.ports
+        defaults: tuple[tuple[str, int | str], ...] = (
+            ("__appium_port__", ps.appium_port),
+            ("__wda_local_port__", ps.wda_port),
+            ("__mjpeg_server_port__", ps.mjpeg_port),
+            ("__mjpeg_local_port__", ps.mjpeg_port),
+            ("__go_ios_tunnel_info_port__", ps.tunnel_port),
+            ("__tunnel_info_port__", ps.tunnel_port),
+            ("__uia2_system_port__", ps.system_port),
+            ("__chromedriver_port__", ps.chromedriver_port),
+            ("__uia2_mjpeg_port__", ps.uia2_mjpeg_port),
+            ("__worker_slot__", ps.slot),
+            ("__appium_server__", rt.appium_url),
+        )
+        for key, value in defaults:
+            if switched_udid or ctx.get_var(key, None) in (None, ""):
+                ctx.set_var(key, value)
+        if plat_low == "android":
+            raw_caps = ctx.get_var("__appium_caps__")
+            caps = dict(raw_caps) if isinstance(raw_caps, dict) else {}
+            if switched_udid:
+                caps["appium:systemPort"] = int(ps.system_port)
+                caps["appium:chromedriverPort"] = int(ps.chromedriver_port)
+                caps["appium:mjpegServerPort"] = int(ps.uia2_mjpeg_port)
+            else:
+                caps.setdefault("appium:systemPort", int(ps.system_port))
+                caps.setdefault("appium:chromedriverPort", int(ps.chromedriver_port))
+                caps.setdefault("appium:mjpegServerPort", int(ps.uia2_mjpeg_port))
+            ctx.set_var("__appium_caps__", caps)
+        return rt
+
+    @staticmethod
+    def _release_sticky_mobile_ports(ctx: ExecutionContext | None) -> None:
+        if ctx is None:
+            return
+        leased = str(ctx.get_var("__sticky_runtime_leased_udid__") or "").strip()
+        if not leased:
+            return
+        ctx.set_var("__sticky_runtime_leased_udid__", "")
+        from ...runtime.device_runtime import release_device_runtime
+
+        release_device_runtime(leased)
+
+    def _sticky_mjpeg_port_for_udid(self, udid: str, default_port: int) -> int:
+        uid = (udid or "").strip()
+        for ctx in (getattr(self, "_inspect_ctx", None), getattr(self, "_mirror_ctx", None)):
+            if ctx is None:
+                continue
+            ctx_udid = str(ctx.get_var("__device_udid__") or "").strip()
+            if uid and ctx_udid != uid:
+                continue
+            for key in ("__mjpeg_server_port__", "__mjpeg_local_port__"):
+                raw = ctx.get_var(key, None)
+                if raw not in (None, ""):
+                    try:
+                        return int(raw)
+                    except (TypeError, ValueError):
+                        pass
+        if not uid:
+            return int(default_port)
+        from ...runtime.device_runtime import peek_device_runtime
+
+        rt = peek_device_runtime(uid)
+        if rt is None:
+            mctx = getattr(self, "_mirror_ctx", None)
+            if mctx is None:
+                mctx = ExecutionContext()
+                self._mirror_ctx = mctx
+            rt = self._bind_sticky_mobile_ports(mctx, uid, "ios")
+        return int(rt.ports.mjpeg_port) if rt is not None else int(default_port)
 
     def _on_mirror_device_gone(self) -> None:
         a, i = getattr(self, "_devices", ([], []))
@@ -124,10 +223,36 @@ class DeviceMirrorMixin(_Base):
             self._mirror_want_live = True
         return ok
 
+    def _close_mirror_coredevice(self, *, background: bool = False) -> None:
+        cd_sess = getattr(self, "_mirror_cd_session", None)
+        self._mirror_cd_session = None
+        self._mirror_cd_ctrl = None
+        self._mirror_cd_sink = None
+        if cd_sess is None:
+            return
+
+        def _do_close(sess=cd_sess) -> None:
+            # noinspection PyBroadException
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+        if background:
+            threading.Thread(
+                target=_do_close,
+                name="mirror-coredevice-close",
+                daemon=True,
+            ).start()
+            return
+        _do_close()
+
     def _on_mirror_stopped(self) -> None:
         """用户停止实时镜像：释放控制会话（AVFoundation helper 随帧源线程停）。"""
         from ...mobile.ios_mirror import set_capture_active  # 延迟：仅 iOS 镜像采集
         self._mirror_want_live = False
+        self._mirror_cd_gen = int(getattr(self, "_mirror_cd_gen", 0)) + 1
+        self._mirror_cd_failed_udid = ""
         cancel = getattr(self, "_mirror_cancel", None)
         if cancel is not None:
             cancel.set()
@@ -136,16 +261,28 @@ class DeviceMirrorMixin(_Base):
         self._mirror_hevc_active = False
         self._mirror_avf_retries = 0
         set_capture_active(False)
+        self._close_mirror_coredevice(background=True)
+        mctx = getattr(self, "_mirror_ctx", None)
+        self._mirror_ctx = None
+        self._release_sticky_mobile_ports(mctx)
         # driver/WDA 收尾放到后台，避免停止镜像时 GUI 卡数秒
         self._release_device_session(blocking=False)
 
     def _build_ios_mjpeg_mirror_opts(self) -> dict:
+        from ...mobile.ios_bootstrap import DEFAULT_MJPEG_PORT  # 延迟：仅 MJPEG 镜像
         from ...mobile.ios_mirror_bootstrap import build_mjpeg_opts  # 延迟：仅 MJPEG 镜像
         from ...keywords.mobile.driver import get_manager  # 延迟：可选 Appium
         if self._inspect_ctx is None:
             return {}
+        self._bind_sticky_mobile_ports(self._inspect_ctx, self._inspect_udid, "ios")
         mgr = get_manager(self._inspect_ctx)
-        return build_mjpeg_opts(self._inspect_udid, mgr)
+        opts = build_mjpeg_opts(self._inspect_udid, mgr)
+        mjpeg_port = self._sticky_mjpeg_port_for_udid(
+            self._inspect_udid, DEFAULT_MJPEG_PORT
+        )
+        if opts.get("mjpeg_url") and mjpeg_port:
+            opts["mjpeg_url"] = f"http://127.0.0.1:{mjpeg_port}"
+        return opts
 
     def _activate_mjpeg_mirror(self) -> None:
         """高帧回退或显式 mjpeg 模式：WDA 会话就绪后切 MJPEG 9100 画面 + 控制。"""
@@ -169,19 +306,16 @@ class DeviceMirrorMixin(_Base):
         """高帧放弃 → 改 WDA+MJPEG（生产回退；``IOS_MIRROR_STRICT=1`` 时不调用）。"""
         from ...mobile.ios_mirror import set_capture_active  # 延迟：仅 iOS 镜像采集
         log = get_logger("镜像")
-        log.warning("高帧采集失败，切换 WDA MJPEG：%s", (reason or "")[:120])
+        log.warning("高帧采集失败，切换 WDA MJPEG")
         self._mirror_avf_active = False
         self._mirror_hevc_active = False
+        self._close_mirror_coredevice(background=True)
         set_capture_active(False)
         self._mirror_control_pending = True
         # noinspection PyProtectedMember
         self.mirror._wait_first_frame = False
         # noinspection PyProtectedMember
         self.mirror._first_frame_timer.stop()
-        if self._ios_session_alive():
-            self._activate_mjpeg_mirror()
-            self._mirror_control_pending = False
-            return True
         self.console.log("高帧采集不可用，正在建立 WDA 会话（MJPEG 9100）…", "镜像")
         self._ensure_ios_session_async(fallback_mjpeg=True)
         return True
@@ -196,6 +330,9 @@ class DeviceMirrorMixin(_Base):
         if not self.mirror.active():
             return False
         log = get_logger("镜像")
+        if getattr(self, "_inspect_handoff_active", False):
+            log.info("检视快照正在切换至 WDA 会话，暂不终止镜像")
+            return True
         if getattr(self, "_mirror_hevc_active", False):
             from ...mobile.ios_mirror import allows_mjpeg_fallback
             if allows_mjpeg_fallback():
@@ -205,11 +342,12 @@ class DeviceMirrorMixin(_Base):
             return False
         if getattr(self, "_mirror_avf_active", False):
             from ...mobile.ios_mirror import build_avf_opts, allows_mjpeg_fallback
-            retries = getattr(self, "_mirror_avf_retries", 0) + 1
-            self._mirror_avf_retries = retries
             max_retries = 3
-            if retries <= max_retries:
-                log.warning("AVFoundation 断流，第 %s 次重启采集：%s", retries, (reason or "")[:120])
+            retries = getattr(self, "_mirror_avf_retries", 0)
+            if self.mirror.source_needs_setup() is not True and retries < max_retries:
+                retries += 1
+                self._mirror_avf_retries = retries
+                log.warning("AVFoundation 断流，第 %s 次重启采集", retries)
                 self.console.log(
                     f"画面断流，正在重启原生采集（{retries}/{max_retries}）…", "镜像", "WARNING")
                 grab = None
@@ -226,15 +364,14 @@ class DeviceMirrorMixin(_Base):
             if allows_mjpeg_fallback():
                 self._mirror_avf_active = False
                 return self._handoff_to_mjpeg(reason)
-            log.error("AVFoundation 采集重试 %s 次仍失败（严格模式，不回退）：%s",
-                      max_retries, (reason or "")[:160])
+            log.error("严格模式下 AVFoundation 采集失败")
             self.console.log(
                 "原生采集无法恢复（严格模式 IOS_MIRROR_STRICT=1），见 ~/.autopilot/logs/avf-capture.log",
                 "镜像", "ERROR")
             return False
         # MJPEG / 其它 iOS 视频源：HTTP 半开连接等会导致线程阻塞且无 failed → 由帧停滞看门狗触发
         if (self._inspect_platform or "").strip() == "iOS" and self._ios_session_alive():
-            log.warning("镜像画面静默断流，重连 MJPEG：%s", (reason or "")[:120])
+            log.warning("镜像画面静默断流，重连 MJPEG")
             self.console.log("画面无新帧，正在重连视频流…", "镜像", "WARNING")
             opts = self._build_ios_mjpeg_mirror_opts()
             if opts.get("mjpeg_url") and self.mirror.swap_video("ios", opts):
@@ -275,10 +412,13 @@ class DeviceMirrorMixin(_Base):
         cancel.clear()
         self.console.log("正在建立 iOS WDA 控制会话…", "镜像")
         # 高帧首帧后画面已在播，勿再盖占位层（状态栏文案已足够）
-        self._ios_sess_worker = SnapshotWorker(self._run_mirror_ios_control_session, self)
+        worker = SnapshotWorker(self._run_mirror_ios_control_session, self)
+        self._ios_sess_worker = worker
         # noinspection PyUnresolvedReferences
-        self._ios_sess_worker.done.connect(self._on_ios_mirror_control_ready)
-        self._ios_sess_worker.start()
+        worker.done.connect(self._on_ios_mirror_control_ready)
+        # noinspection PyUnresolvedReferences
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _run_mirror_ios_control_session(self) -> bool:
         """保留后台异常的可操作诊断，避免 ``SnapshotWorker`` 将根因折叠成 ``None``。"""
@@ -296,7 +436,7 @@ class DeviceMirrorMixin(_Base):
                 ),
             )
             self._mirror_control_error = detail
-            get_logger("镜像").exception("iOS 镜像控制会话异常：%s", detail)
+            get_logger("镜像").error("iOS 镜像控制会话异常：%s", detail)
             return False
 
     def _mirror_ios_control_session(self) -> bool:
@@ -337,6 +477,7 @@ class DeviceMirrorMixin(_Base):
             self._inspect_ctx.set_var("__inspect_platform__", "iOS")
             backend_mode = getattr(self, "_ios_backend_mode", "auto") or "auto"
             self._inspect_ctx.set_var("__mobile_backend_mode__", backend_mode)
+        rt = self._bind_sticky_mobile_ports(self._inspect_ctx, target_udid, "ios")
 
         cancel = getattr(self, "_mirror_cancel", None)
         if cancel is not None:
@@ -349,10 +490,10 @@ class DeviceMirrorMixin(_Base):
                 wda = ib.IosDevicePrep(target_udid, "").discover_wda()
                 self._inspect_wda = wda
             except Exception as e:  # noqa: BLE001
-                self._mirror_control_error = str(e)
-                get_logger("镜像").error(
-                    "未发现 WDA bundle（udid=%s）：%s",
-                    target_udid or "?", e)
+                failure = mobile_dependency_error(e, "iOS")
+                self._mirror_control_error = (failure.detail if failure else
+                                              "无法检测 WDA，请检查设备连接及 WDA 安装状态。")
+                get_logger("镜像").error("%s", self._mirror_control_error)
                 return False
 
         base_vars: dict = {}
@@ -362,12 +503,24 @@ class DeviceMirrorMixin(_Base):
             # 仅镜像控制会话禁用空闲看门狗（newCommandTimeout=0）：镜像是交互式的，用户
             # 盯着画面不发指令时不能让 Appium 判超时杀 session。检视快照是一次性的，沿用
             # 默认 60s，不受此影响（改动面只限镜像）。
+            wda_port = int(self._inspect_ctx.get_var("__wda_local_port__") or (rt.ports.wda_port if rt else 8100))
+            mjpeg_port = int(self._inspect_ctx.get_var("__mjpeg_server_port__") or (rt.ports.mjpeg_port if rt else 9100))
             ib.merge_appium_ios_caps(
                 base_vars, target_udid, wda, getattr(self, "_ios_backend_mode", "auto"),
-                extra={"appium:newCommandTimeout": 0})
-            self._inspect_ctx.set_var(
-                "__appium_server__",
-                getattr(self._appium_server, "url", None) or "http://127.0.0.1:4723")
+                extra={
+                    "appium:newCommandTimeout": 0,
+                    "appium:wdaLocalPort": wda_port,
+                    "appium:mjpegServerPort": mjpeg_port,
+                })
+            caps = base_vars.get("__appium_caps__")
+            if isinstance(caps, dict):
+                if "appium:webDriverAgentUrl" in caps:
+                    caps["appium:webDriverAgentUrl"] = f"http://127.0.0.1:{wda_port}"
+                if "webDriverAgentUrl" in caps:
+                    caps["webDriverAgentUrl"] = f"http://127.0.0.1:{wda_port}"
+            srv_url = getattr(getattr(self, "_appium_server", None), "url", None)
+            default_url = rt.appium_url if rt is not None else "http://127.0.0.1:4723"
+            self._inspect_ctx.set_var("__appium_server__", srv_url or default_url)
         for k, v in base_vars.items():
             self._inspect_ctx.set_var(k, v)
 
@@ -403,22 +556,139 @@ class DeviceMirrorMixin(_Base):
         return False
 
     def _on_mirror_first_frame(self) -> None:
-        """真实高帧首帧后建 WDA（无首帧不启 WDA）。"""
+        """真实高帧首帧后激活控制：iOS 27+ 共享 CoreDevice HID 零等待直接挂载，否则走原有 WDA 控制。"""
         if not self.mirror.active():
             return
         if not getattr(self.mirror, "_got_real_frame", False):
             return
-        self.console.log("画面首帧已到，启动 WDA 控制…", "镜像")
-        if self._ios_session_alive():
-            self._on_ios_mirror_control_ready(True)
+        cd_sess = getattr(self, "_mirror_cd_session", None)
+        cd_sink = getattr(self, "_mirror_cd_sink", None)
+        if (
+            getattr(self, "_mirror_hevc_active", False)
+            and cd_sess is not None
+            and getattr(cd_sess, "alive", False)
+            and cd_sink is not None
+        ):
+            self.mirror.attach_control(cd_sink)
+            self.console.log("画面首帧已到，CoreDevice 原生 HID 控制就绪（免 WDA）", "镜像")
             return
+        self.console.log("画面首帧已到，启动 WDA 控制…", "镜像")
         w = getattr(self, "_ios_sess_worker", None)
         if w is not None and w.isRunning():
             return
         self._ensure_ios_session_async()
 
+    def _start_mirror_coredevice_async(self, udid: str) -> None:
+        """后台启动 iOS 27 CoreDevice 共享隧道，避免阻塞 Qt 主线程。"""
+        w = getattr(self, "_mirror_cd_worker", None)
+        if w is not None and w.isRunning():
+            return
+        self._mirror_udid = udid
+        self._mirror_want_live = True
+        self._mirror_control_pending = True
+        gen = int(getattr(self, "_mirror_cd_gen", 0)) + 1
+        self._mirror_cd_gen = gen
+        cancel = getattr(self, "_mirror_cancel", None)
+        if cancel is None:
+            cancel = threading.Event()
+            self._mirror_cancel = cancel
+        cancel.clear()
+        self.console.log("正在建立 iOS 27 CoreDevice 共享隧道…", "镜像")
+
+        def _work():
+            from ...mobile.ios_core_device import CoreDeviceController, CoreDeviceSession
+            from ...inspector.stream.control import CoreDeviceControlSink
+
+            cd_holder: list[CoreDeviceController] = []
+            cd_sess = CoreDeviceSession(
+                udid,
+                on_orientation=lambda orient: cd_holder[0].set_orientation(orient)
+                if cd_holder
+                else None,
+            )
+            try:
+                cd_sess.start()
+                cd_ctrl = CoreDeviceController(cd_sess)
+                cd_holder.append(cd_ctrl)
+                return ("ok", gen, udid, cd_sess, cd_ctrl, CoreDeviceControlSink(cd_ctrl))
+            except Exception as cd_exc:  # noqa: BLE001
+                # noinspection PyBroadException
+                try:
+                    cd_sess.close()
+                except Exception:
+                    pass
+                return ("err", gen, udid, str(cd_exc))
+
+        worker = SnapshotWorker(_work, self)
+        self._mirror_cd_worker = worker
+        # noinspection PyUnresolvedReferences
+        worker.done.connect(self._on_mirror_coredevice_ready)
+        # noinspection PyUnresolvedReferences
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_mirror_coredevice_ready(self, payload) -> None:
+        sender = self.sender() if hasattr(self, "sender") else None
+        if sender is not None and sender is getattr(self, "_mirror_cd_worker", None):
+            self._mirror_cd_worker = None
+        self._mirror_control_pending = False
+        if not payload or not isinstance(payload, tuple):
+            return
+        status = payload[0]
+        gen = payload[1]
+        udid = payload[2]
+        cancel = getattr(self, "_mirror_cancel", None)
+        stale = (
+            gen != int(getattr(self, "_mirror_cd_gen", 0))
+            or (cancel is not None and cancel.is_set())
+            or not getattr(self, "_mirror_want_live", False)
+            or (self._inspect_udid or "").strip() != udid
+        )
+        if status == "ok":
+            cd_sess, cd_ctrl, cd_sink = payload[3], payload[4], payload[5]
+            if stale:
+                threading.Thread(
+                    target=cd_sess.close,
+                    name="mirror-coredevice-stale-close",
+                    daemon=True,
+                ).start()
+                return
+            self._mirror_cd_session = cd_sess
+            self._mirror_cd_ctrl = cd_ctrl
+            self._mirror_cd_sink = cd_sink
+            self._mirror_cd_failed_udid = ""
+        else:
+            err = payload[3]
+            if stale:
+                return
+            self._mirror_cd_failed_udid = udid
+            get_logger("镜像").warning(
+                "CoreDevice 原生 HID 准备未就绪，自动回退 WDA 控制：%s", err
+            )
+        if not self.mirror.active() and getattr(self, "_mirror_want_live", False):
+            self._mirror_resuming = True
+            self.mirror.btn_live.setChecked(True)
+
+    def _cached_ios_version(self, udid: str) -> str:
+        from ...mobile.ios_bootstrap import device_ios_version
+
+        uid = (udid or "").strip()
+        cache = getattr(self, "_ios_version_cache", None)
+        if cache is None:
+            cache = {}
+            self._ios_version_cache = cache
+        if uid and uid in cache:
+            return cache[uid]
+        ver = device_ios_version(uid)
+        if uid and ver:
+            cache[uid] = ver
+        return ver
+
     def _on_ios_mirror_control_ready(self, ok) -> None:
         """镜像控制就绪：高帧模式 attach 控制；高帧→MJPEG 回退则切 9100 画面。"""
+        sender = self.sender() if hasattr(self, "sender") else None
+        if sender is not None and sender is getattr(self, "_ios_sess_worker", None):
+            self._ios_sess_worker = None
         self._mirror_control_pending = False
         fallback_mjpeg = getattr(self, "_mirror_fallback_mjpeg", False)
         self._mirror_fallback_mjpeg = False
@@ -456,8 +726,15 @@ class DeviceMirrorMixin(_Base):
                 self.mirror.attach_control(control)
             return
         detail = (getattr(self, "_mirror_control_error", "") or "WDA 会话探活失败").strip()
-        if self.mirror.active():
+        if fallback_mjpeg and self.mirror.active():
+            self.mirror.stop()
+            message = f"镜像回退失败：{detail}"
+            self.mirror.lbl.setText("WDA 镜像连接失败")
+            self.mirror.view.set_hint(f"{message}\n请检查 WDA 会话后重新开始镜像")
+        elif self.mirror.active():
             message = f"镜像控制建立失败，画面保持只读：{detail}"
+            self.mirror.lbl.setText("镜像仅可观看，控制连接失败")
+            self.mirror.lbl.setToolTip(message)
         else:
             message = f"iOS 镜像连接失败：{detail}"
             self.mirror.lbl.setText("iOS 镜像连接失败")
@@ -489,19 +766,16 @@ class DeviceMirrorMixin(_Base):
         _try_avf = plat == "iOS" and can_try_avf_mirror(_intent, host=host_os())
         _try_hevc = False
         if plat == "iOS" and not _try_avf:
-            from ...mobile.ios_bootstrap import device_ios_version
             _try_hevc = can_try_hevc_mirror(
                 _intent,
                 host=host_os(),
-                ios_version=device_ios_version(self._inspect_udid),
+                ios_version=self._cached_ios_version(self._inspect_udid),
             )
         if plat == "iOS" and not self._ios_session_alive() and not _try_avf and not _try_hevc:
             self._ensure_ios_session_async()
             return None
         self._mirror_udid = self._inspect_udid   # 记住镜像的具体设备，供拔出检测
-        from ...mobile.ios_bootstrap import (  # 延迟：iOS 工具链
-            DEFAULT_MJPEG_PORT, ensure_mjpeg_ready, mjpeg_alive,
-        )
+        from ...mobile.ios_bootstrap import DEFAULT_MJPEG_PORT  # 延迟：iOS 工具链
         if plat == "Android":
             # scrcpy 自带控制通道，无需 Appium 会话；有会话则补 grab 兜底
             opts = {"serial": self._inspect_udid}
@@ -541,19 +815,46 @@ class DeviceMirrorMixin(_Base):
             self._mirror_avf_active = False
             opts["hevc_udid"] = self._inspect_udid
             opts["hevc_max_width"] = 1080
+            if drv is None:
+                from ...mobile.ios_core_device import coredevice_control_enabled
+
+                if coredevice_control_enabled():
+                    cd_sess = getattr(self, "_mirror_cd_session", None)
+                    cd_ctrl = getattr(self, "_mirror_cd_ctrl", None)
+                    if (
+                        cd_sess is not None
+                        and getattr(cd_sess, "alive", False)
+                        and (getattr(cd_sess, "udid", "") or "").strip() == self._inspect_udid
+                    ):
+                        opts["hevc_session"] = cd_sess
+                        if cd_ctrl is not None:
+                            opts.setdefault("grab", cd_ctrl.screenshot_png)
+                        get_logger("镜像").info("镜像走 iOS 27 CoreDevice 共享隧道（HEVC + 原生 HID）")
+                        return "ios", opts, None
+                    if getattr(self, "_mirror_cd_failed_udid", "") != self._inspect_udid:
+                        self._close_mirror_coredevice(background=True)
+                        self._start_mirror_coredevice_async(self._inspect_udid)
+                        return None
+                    self._mirror_cd_failed_udid = ""
+            else:
+                self._close_mirror_coredevice(background=True)
             get_logger("镜像").info("镜像走 iOS 27 CoreDevice HEVC")
             return "ios", opts, None
         self._mirror_hevc_active = False
 
         if _use_mjpeg_video:
             from ...mobile.ios_mirror_bootstrap import build_mjpeg_opts
+            mjpeg_port = self._sticky_mjpeg_port_for_udid(
+                self._inspect_udid, DEFAULT_MJPEG_PORT
+            )
             if mgr is not None:
                 opts.update(build_mjpeg_opts(self._inspect_udid, mgr))
-            else:
-                mjpeg_port = DEFAULT_MJPEG_PORT
-                ensure_mjpeg_ready(self._inspect_udid, mjpeg_port, prep=None)
-                if mjpeg_alive(mjpeg_port):
+                if opts.get("mjpeg_url"):
                     opts["mjpeg_url"] = f"http://127.0.0.1:{mjpeg_port}"
+            else:
+                self.console.log("正在建立 WDA 控制会话…（MJPEG 画面）", "镜像")
+                self._ensure_ios_session_async(fallback_mjpeg=True)
+                return None
             if opts.get("mjpeg_url"):
                 if _intent == MIRROR_MJPEG:
                     get_logger("镜像").info("MJPEG 9100 就绪（显式 mjpeg 模式）")
@@ -584,13 +885,17 @@ class DeviceMirrorMixin(_Base):
 
         # Win/Linux auto 或高帧不可用 → MJPEG
         from ...mobile.ios_mirror_bootstrap import build_mjpeg_opts
+        mjpeg_port = self._sticky_mjpeg_port_for_udid(
+            self._inspect_udid, DEFAULT_MJPEG_PORT
+        )
         if mgr is not None:
             opts.update(build_mjpeg_opts(self._inspect_udid, mgr))
-        else:
-            mjpeg_port = DEFAULT_MJPEG_PORT
-            ensure_mjpeg_ready(self._inspect_udid, mjpeg_port, prep=None)
-            if mjpeg_alive(mjpeg_port):
+            if opts.get("mjpeg_url"):
                 opts["mjpeg_url"] = f"http://127.0.0.1:{mjpeg_port}"
+        else:
+            self.console.log("正在建立 WDA 控制会话…", "镜像")
+            self._ensure_ios_session_async(fallback_mjpeg=True)
+            return None
         if opts.get("mjpeg_url"):
             get_logger("镜像").info("MJPEG 9100 就绪，镜像走视频流")
         elif mgr is not None and getattr(mgr, "backend", "") == "appium":
@@ -634,7 +939,7 @@ class DeviceMirrorMixin(_Base):
         try:
             if mirror.active():
                 mirror.stop()
-            self.console.log(f"开始实时镜像：{plat} {udid}", "镜像")
+            self.console.log(f"开始实时镜像：{plat}", "镜像")
             mirror.request_start()
         finally:
             self._mirror_from_hub = False

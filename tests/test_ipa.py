@@ -4,6 +4,8 @@
 验证 parse_ipa 字段抽取与 ipa_precheck 的过期/设备不在授权列表分支。
 """
 
+import pytest
+
 import os
 import plistlib
 import sys
@@ -36,7 +38,7 @@ def _wrap_provision(plist: dict) -> bytes:
     return b"\x30\x82CMS-HEADER-BYTES" + plistlib.dumps(plist) + b"\x00\x00signature"
 
 
-def test_parse_ipa_basic() -> bool:
+def test_parse_ipa_basic() -> None:
     d = tempfile.mkdtemp()
     ipa = os.path.join(d, "demo.ipa")
     _make_ipa(ipa, {
@@ -59,10 +61,10 @@ def test_parse_ipa_basic() -> bool:
           and info.signing_type == "App Store（无内嵌描述文件）"   # 无 mobileprovision
           and len(info.file_md5) == 32 and info.file_size_byte > 0)
     print("parse_ipa 基础+扩展字段:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_parse_ipa_provision() -> bool:
+def test_parse_ipa_provision() -> None:
     d = tempfile.mkdtemp()
     ipa = os.path.join(d, "demo2.ipa")
     prov = _wrap_provision({
@@ -75,10 +77,10 @@ def test_parse_ipa_provision() -> bool:
           and info.uuid == "1111-2222"
           and info.provisioned_devices == ["UDID-A", "UDID-B"])
     print("parse_ipa 描述文件字段:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_parse_ipa_errors() -> bool:
+def test_parse_ipa_errors() -> None:
     d = tempfile.mkdtemp()
     miss = os.path.join(d, "nope.ipa")
     raised_missing = False
@@ -106,10 +108,10 @@ def test_parse_ipa_errors() -> bool:
         raised_noplist = True
     ok = raised_missing and raised_badzip and raised_noplist
     print("parse_ipa 错误分支(缺失/非zip/无plist):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_ipa_precheck() -> bool:
+def test_ipa_precheck() -> None:
     from autopilot.mobile.ipa import IpaInfo
     # 干净开发包：设备在授权列表、未过期
     clean = IpaInfo(bundle_id="c.d", expiration_date="2999-01-01T00:00:00",
@@ -129,10 +131,10 @@ def test_ipa_precheck() -> bool:
     ok = (p_ok and p_dev and p_exp and p_nob and p_dist
           and datetime.fromisoformat("2000-01-01") < datetime.now() < datetime.fromisoformat("2999-01-01"))
     print("ipa_precheck(过期/设备/缺bundle/分发包放行):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_signing_type_and_display() -> bool:
+def test_signing_type_and_display() -> None:
     from autopilot.mobile.ipa import _signing_type, IpaInfo
     dev = _signing_type(True, {"Entitlements": {"get-task-allow": True},
                                "ProvisionedDevices": ["A"]})
@@ -153,15 +155,11 @@ def test_signing_type_and_display() -> bool:
     exp_ok = exp_future is not None and exp_future > 0 and exp_none is None
     ok = types_ok and disp and exp_ok
     print("分发类型推断/display占位/过期天数:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_parse_ipa_basic(), test_parse_ipa_provision(),
-              test_parse_ipa_errors(), test_ipa_precheck(),
-              test_signing_type_and_display()])
-    print("\n总结:", "✅ IPA 解析/预检全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

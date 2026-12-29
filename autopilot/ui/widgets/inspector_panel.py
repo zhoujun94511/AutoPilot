@@ -23,6 +23,8 @@ from PyQt6.QtWidgets import (
 
 from .grip_splitter import GripSplitter
 from .empty_state import EmptyState
+from ..errors import SnapshotFailure
+from ...runtime.log import get_logger
 
 # noinspection PyPep8Naming
 from ...inspector import tree as T
@@ -48,7 +50,7 @@ class SnapshotWorker(QThread):
     """后台取快照：避免首次连接新设备（如 Appium 装 uiautomator2）阻塞 GUI 假死。
 
     provider 在 worker 线程执行，故其内部日志须走线程安全的 logger 桥接，勿直接碰控件。"""
-    done = pyqtSignal(object)        # 快照数据元组 (png, xml, platform, backend) 或 None
+    done = pyqtSignal(object)        # 传回 provider 的结果；快照失败可携带 SnapshotFailure
 
     def __init__(self, provider, parent=None) -> None:
         super().__init__(parent)
@@ -216,10 +218,8 @@ class InspectorPanel(QWidget):
         root.addLayout(bar)
 
         self._workspace_hint = _WORKSPACE_IDLE
-        self._workspace_ph = EmptyState("mdi6.cellphone-screenshot")
+        self._workspace_ph = EmptyState("mdi6.cellphone-screenshot", selectable=True)
         self._workspace_ph.setObjectName("inspector_workspace_empty")
-        # 主空态需可点穿到…实际无底层；取消透传以免误以为可点选
-        self._workspace_ph.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
 
         split = GripSplitter(
             Qt.Orientation.Horizontal,
@@ -430,10 +430,13 @@ class InspectorPanel(QWidget):
         self.lbl.setText("正在取快照…")
         self.view.set_hint("正在取快照…\n首次链接新设备可能需安装/初始化驱动（如 uiautomator2/WDA），请稍候")
         self._sync_pane_empties(loading=True)
-        self._snap_worker = SnapshotWorker(self.snapshot_provider, self)
+        worker = SnapshotWorker(self.snapshot_provider, self)
+        self._snap_worker = worker
         # noinspection PyUnresolvedReferences
-        self._snap_worker.done.connect(self._on_snapshot)
-        self._snap_worker.start()
+        worker.done.connect(self._on_snapshot)
+        # noinspection PyUnresolvedReferences
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
         self.sync_cancel_btn()
 
     @property
@@ -475,11 +478,6 @@ class InspectorPanel(QWidget):
         self.sync_cancel_btn()
         if worker is not None and worker is self._snap_worker:
             self._snap_worker = None
-            # noinspection PyBroadException
-            try:
-                worker.deleteLater()
-            except Exception:
-                pass
         if self._snap_cancelled:
             self._snap_cancelled = False
             # 后台调用已收尾（不再用 driver）→ 此刻释放设备会话最安全，免端口/隧道残留
@@ -489,6 +487,11 @@ class InspectorPanel(QWidget):
             self._sync_pane_empties()
             self.sync_cancel_btn()
             return                       # 丢弃这次结果
+        if isinstance(data, SnapshotFailure):
+            get_logger("检视").error("%s", data.log_message)
+            self.lbl.clear()
+            self._clear_inspector_content(data.title)
+            return
         if not data:
             self.lbl.setText("当前无可检视的会话（先启动 App/浏览器）")
             self.view.set_hint("无可检视会话\n确认已连接设备/浏览器后再「🔄 刷新快照」")
@@ -514,6 +517,7 @@ class InspectorPanel(QWidget):
         logical_size: Optional[dict] = None,
     ) -> None:
         """核心：解析快照 + 渲染截图/控件框 + 填充树（离线可直接调用）。"""
+        self._workspace_hint = _WORKSPACE_IDLE
         self._platform = platform
         self._backend = backend or ""
         self._png = png or b""          # 留存原始截图，供框选裁剪图片定位

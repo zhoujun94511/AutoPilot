@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import threading
 from typing import Optional
 
@@ -38,7 +39,7 @@ class ExecutionWorker(QThread):
                  fault_times: int = 0,
                  parent=None) -> None:
         super().__init__(parent)
-        self._testcases = testcases
+        self._testcases = deepcopy(testcases)
         self._name = name
         self._fault_strategy = fault_strategy
         self._base_vars = base_vars
@@ -57,6 +58,10 @@ class ExecutionWorker(QThread):
         self._active_contexts: set[object] = set()
 
     @property
+    def project_dir(self) -> str:
+        return str((self._base_vars or {}).get("__project_path__") or "")
+
+    @property
     def cancel_event(self):
         """兼容旧代码：与 control.cancel_event 同一对象。"""
         return self.control.cancel_event
@@ -65,12 +70,18 @@ class ExecutionWorker(QThread):
     def pause_event(self):
         return self.control.pause_event
 
-    def request_stop(self) -> None:
+    def request_stop(self, *, wait_for_children: bool = True) -> None:
         self.control.request_stop()
         with self._context_lock:
             contexts = tuple(self._active_contexts)
-        for ctx in contexts:
-            self.control.terminate_children(ctx)
+        def terminate_children() -> None:
+            for ctx in contexts:
+                self.control.terminate_children(ctx)
+
+        if wait_for_children:
+            terminate_children()
+        elif contexts:
+            threading.Thread(target=terminate_children, name="cancel-execution-children", daemon=True).start()
 
     def _track_context(self, ctx) -> None:
         with self._context_lock:

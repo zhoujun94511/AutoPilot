@@ -4,6 +4,8 @@
 定次循环(cycle_times)、Excel 数据驱动循环(COLUMN 取列值)。
 """
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -21,15 +23,15 @@ from autopilot.model.testcase import TestCase, Step, StepSet, ParamValue
 from autopilot.engine import Executor, FaultStrategy
 
 
-def test_dataconfig() -> bool:
+def test_dataconfig() -> None:
     cfg = dataconfig.loads("!baseUrl:首页地址\nbaseUrl=http://x\nuser=admin\n# 注释行\n")
     ok = cfg.as_dict() == {"baseUrl": "http://x", "user": "admin"} and \
         cfg.comments.get("baseUrl") == "首页地址"
     print("DataConfig 解析:", "✅" if ok else "❌", cfg.as_dict())
-    return ok
+    assert ok
 
 
-def test_if_else() -> bool:
+def test_if_else() -> None:
     ctx = ExecutionContext()
     ctx.set_var("score", "80")
     tc = TestCase(name="ifelse")
@@ -45,10 +47,10 @@ def test_if_else() -> bool:
     Executor(ctx).run_testcase(tc)
     ok = ctx.get_var("result") == "pass"
     print("if/else(大于等于):", "✅" if ok else "❌", "result=", ctx.get_var("result"))
-    return ok
+    assert ok
 
 
-def test_cycle_loop() -> bool:
+def test_cycle_loop() -> None:
     ctx = ExecutionContext()
     ctx.set_var("count", "0")
     # 用 log 累计：循环 3 次，每次 log，验证循环体执行 3 次
@@ -64,10 +66,10 @@ def test_cycle_loop() -> bool:
     logs = [x for x in ctx.logs if x == "iter"]
     ok = len(logs) == 3
     print("定次循环 cycle_times=3:", "✅" if ok else "❌", "log次数=", len(logs))
-    return ok
+    assert ok
 
 
-def test_excel_datadriven() -> bool:
+def test_excel_datadriven() -> None:
     from openpyxl import Workbook
     tmp = tempfile.mkdtemp()
     xlsx = os.path.join(tmp, "data.xlsx")
@@ -102,10 +104,10 @@ def test_excel_datadriven() -> bool:
           and ctx.get_var("lastUser") == "carol")
     print("Excel 数据驱动(3行):", "✅" if ok else "❌", "迭代名字=", names,
           "| 统计=", res.counts())
-    return ok
+    assert ok
 
 
-def test_stepset_datadriven() -> bool:
+def test_stepset_datadriven() -> None:
     """步骤组绑定数据池 DATATABLE(路径,私有)：children 按行执行，COLUMN 取列值；未污染外层。"""
     ctx = ExecutionContext()
     ctx.set_var("outer", "keep")
@@ -122,10 +124,10 @@ def test_stepset_datadriven() -> bool:
     ok = (names == ["alice", "bob"] and res.counts().get("FAIL", 0) == 0
           and not ctx.data_row)   # 私有作用域：行末已还原
     print("步骤组数据驱动(逐行/COLUMN/私有还原):", "✅" if ok else "❌", names)
-    return ok
+    assert ok
 
 
-def test_case_datadriven() -> bool:
+def test_case_datadriven() -> None:
     """用例级绑定数据池：case 主体整体逐行循环；before/after 各一次。"""
     ctx = ExecutionContext()
     with tempfile.TemporaryDirectory() as d:
@@ -143,10 +145,10 @@ def test_case_datadriven() -> bool:
           and ctx.logs.count("A") == 1            # 后置一次
           and res.counts().get("FAIL", 0) == 0)
     print("用例级数据驱动(主体3行/前后各1次):", "✅" if ok else "❌", body)
-    return ok
+    assert ok
 
 
-def test_datatable_columns() -> bool:
+def test_datatable_columns() -> None:
     """engine.datatable_columns：从绑定数据文件读表头列名；未绑定/NONE/缺文件→[]。"""
     from autopilot.engine.executor import datatable_columns
     with tempfile.TemporaryDirectory() as d:
@@ -160,10 +162,10 @@ def test_datatable_columns() -> bool:
     ok = (cols == ["user", "pwd", "note"] and cols_rel == ["user", "pwd", "note"]
           and none == [] and missing == [])
     print("engine.datatable_columns(表头/相对路径/NONE空/缺文件空):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_fallback_values() -> bool:
+def test_fallback_values() -> None:
     """参数 || 容错值：取首个非空；空值回退；COLUMN 空→回退字面量；无 || 不受影响。"""
     ctx = ExecutionContext()
     ctx.set_var("empty", "")
@@ -174,7 +176,7 @@ def test_fallback_values() -> bool:
     d = ctx.resolve("plain") == "plain"                   # 无 || 原样
     ok = a and b and c and d
     print("参数 || 容错值(非空优先/空回退/COLUMN回退/无||不变):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def _inject_kw(kid, func, out=None):
@@ -184,7 +186,7 @@ def _inject_kw(kid, func, out=None):
     return lambda: REGISTRY.pop(kid, None)
 
 
-def test_shell_semantics() -> bool:
+def test_shell_semantics() -> None:
     """壳语义：after 为 finally 总执行；fault 仅失败时执行；成功时不跑 fault。"""
     hits = []
     undo = _inject_kw("_t_mark", lambda _c, tag="": hits.append(tag))
@@ -212,10 +214,10 @@ def test_shell_semantics() -> bool:
     finally:
         undo(); undo_fail()
     print("壳语义(after=finally/fault=失败兜底):", "✅" if ok else "❌", hits)
-    return ok
+    assert ok
 
 
-def test_step_timeout() -> bool:
+def test_step_timeout() -> None:
     """步骤超时熔断(opt-in)：step_timeout_ms>0 时慢关键字被熔断记 FAIL；默认0不影响。"""
     import time as _t
     undo = _inject_kw("_t_slow", lambda _c: _t.sleep(2))
@@ -234,16 +236,11 @@ def test_step_timeout() -> bool:
     finally:
         undo()
     print("步骤超时熔断(开启熔断/关闭不影响):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_dataconfig(), test_if_else(), test_cycle_loop(), test_excel_datadriven(),
-              test_shell_semantics(), test_step_timeout(),
-              test_stepset_datadriven(), test_case_datadriven(),
-              test_fallback_values(), test_datatable_columns()])
-    print("\n总结:", "✅ 全部通过" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

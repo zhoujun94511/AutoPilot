@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 from unittest.mock import MagicMock, patch
@@ -18,7 +20,7 @@ from autopilot.keywords.context import ExecutionContext
 from autopilot.keywords.mobile.session import app_snapshot
 
 
-def test_snapshot_path_includes_udid() -> bool:
+def test_snapshot_path_includes_udid() -> None:
     ctx = ExecutionContext()
     udid = "00008140-0010000000000001"
     ctx.set_var("__device_udid__", udid)
@@ -35,13 +37,11 @@ def test_snapshot_path_includes_udid() -> bool:
     shot_path = captured.get("path") or ""
     ok = udid in shot_path or udid[-8:] in shot_path
     print("截屏路径含 UDID 后缀:", "✅" if ok else "❌", shot_path)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = test_snapshot_path_includes_udid()
-    print("\n总结:", "✅ 截屏路径全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

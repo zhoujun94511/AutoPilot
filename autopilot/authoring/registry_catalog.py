@@ -83,6 +83,14 @@ def build_keyword_catalog(
     catalog = load_catalog()
     out: list[dict[str, Any]] = []
 
+    native_prefixes: dict[str, tuple[str, ...]] = {
+        "web": ("web_", "browser_"),
+        "android": ("mobile_",),
+        "ios": ("mobile_", "ios_"),
+        "http": ("http_", "json_", "xml_", "api_"),
+    }
+    plat_native = native_prefixes.get(plat, ())
+
     def _sort_key(item: tuple[str, Any]) -> tuple[int, str]:
         sort_kid = item[0]
         pinned = (
@@ -91,7 +99,11 @@ def build_keyword_catalog(
         ) or (plat == "web" and sort_kid in _WEB_NAVIGATION_KEYWORDS) or (
             plat == "http" and sort_kid in _HTTP_CORE_KEYWORDS
         )
-        return 0 if pinned else 1, sort_kid
+        if pinned:
+            return 0, sort_kid
+        if plat_native and any(sort_kid.startswith(p) for p in plat_native):
+            return 1, sort_kid
+        return 2, sort_kid
 
     for kid, meta in sorted(catalog.by_id.items(), key=_sort_key):
         if is_authoring_blocked_keyword(kid):

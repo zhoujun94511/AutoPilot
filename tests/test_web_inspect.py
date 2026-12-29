@@ -1,5 +1,7 @@
 """阶段19 Web 检视（离线）：DOM 快照 JSON → 控件树 / 命中 / 候选定位符。"""
 
+import pytest
+
 import json
 import os
 import sys
@@ -29,7 +31,7 @@ _SNAP = json.dumps({
 })
 
 
-def test_parse_and_hit() -> bool:
+def test_parse_and_hit() -> None:
     root = T.parse_snapshot(_SNAP, "web")
     cnt = sum(1 for _ in root.iter_all())
     root_ok = root.bounds == (0, 0, 1000, 800)
@@ -38,10 +40,10 @@ def test_parse_and_hit() -> bool:
     hit_ok = hit is not None and hit.tag == "button" and hit.attrs.get("id") == "login"
     ok = root_ok and cnt == 5 and hit_ok
     print("Web 解析+命中:", "✅" if ok else "❌", f"({cnt} 节点)")
-    return ok
+    assert ok
 
 
-def test_web_locators() -> bool:
+def test_web_locators() -> None:
     root = T.parse_snapshot(_SNAP, "web")
     btn = next(n for n in root.iter_all() if n.attrs.get("id") == "login")
     inp = next(n for n in root.iter_all() if n.attrs.get("name") == "user")
@@ -57,10 +59,10 @@ def test_web_locators() -> bool:
     fallback = all(any(s.startswith("xpath::/") for s in g) for g in (blocs, ilocs, alocs))
     ok = btn_ok and inp_ok and a_ok and fallback
     print("Web 候选定位符:", "✅" if ok else "❌", blocs[:3])
-    return ok
+    assert ok
 
 
-def test_zero_size_container_keeps_children() -> bool:
+def test_zero_size_container_keeps_children() -> None:
     """父级 rect 为 0 但子链接可见时，子节点仍应进树（百度顶栏类布局）。"""
     snap = json.dumps({
         "viewport": [800, 600], "dpr": 1,
@@ -81,10 +83,10 @@ def test_zero_size_container_keeps_children() -> bool:
     ok = (a is not None and a.attrs.get("text") == "新闻"
           and hit is not None and hit.tag == "a")
     print("零尺寸容器保留子链接:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_browser_validated_loc() -> bool:
+def test_browser_validated_loc() -> None:
     """浏览器内已校验的 loc{id,css,xpath} 应被原样带上并优先于启发式。"""
     snap = json.dumps({
         "viewport": [800, 600], "dpr": 1,
@@ -100,10 +102,10 @@ def test_browser_validated_loc() -> bool:
     prefer = locs[:3] == ["id::go", "css::#go", "xpath:://*[@id='go']"]
     ok = carried and prefer
     print("浏览器校验定位符直采:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_nested_span_text_for_automation() -> bool:
+def test_nested_span_text_for_automation() -> None:
     """<a><span>文案</span></a>：自动化常用，父节点应带上可定位文案。"""
     snap = json.dumps({
         "viewport": [400, 300], "dpr": 1,
@@ -119,10 +121,10 @@ def test_nested_span_text_for_automation() -> bool:
     locs = [loc for _, loc in T.generate_locators(root, a, "web")]
     ok = a.attrs.get("text") == "登录" and any("normalize-space()='登录'" in s for s in locs)
     print("嵌套 span 文案定位:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_data_attr_locator() -> bool:
+def test_data_attr_locator() -> None:
     root = T.parse_snapshot(json.dumps({
         "viewport": [400, 300], "dpr": 1,
         "tree": {"tag": "html", "attrs": {}, "rect": [0, 0, 400, 300], "children": [
@@ -134,16 +136,11 @@ def test_data_attr_locator() -> bool:
     locs = [loc for _, loc in T.generate_locators(root, div, "web")]
     ok = "css::[data-role='submit']" in locs
     print("data-* 候选定位符:", "✅" if ok else "❌", locs)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_parse_and_hit(), test_web_locators(),
-              test_zero_size_container_keeps_children(),
-              test_nested_span_text_for_automation(), test_data_attr_locator(),
-              test_browser_validated_loc()])
-    print("\n总结:", "✅ Web 检视全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

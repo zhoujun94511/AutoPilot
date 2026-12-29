@@ -50,6 +50,18 @@ def test_has_mapping_required(tmp_path):
     assert has_mapping_required(str(p)) is False
 
 
+def test_disabled_group_with_legacy_mapping_placeholder_is_ignored(tmp_path):
+    import yaml
+
+    p = tmp_path / "legacy.tc.yaml"
+    _write_tc(p, logical_id="lc-legacy", mapping=True)
+    data = yaml.safe_load(p.read_text(encoding="utf-8"))
+    placeholders = data["shells"]["case"]
+    data["shells"]["case"] = [{"step": "group", "is_run": False, "children": placeholders}]
+    p.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert not has_mapping_required(str(p))
+
+
 def test_collect_status_targets_splits_mapping(tmp_path):
     ok = tmp_path / "ok.tc.yaml"
     bad_map = tmp_path / "bad_map.tc.yaml"

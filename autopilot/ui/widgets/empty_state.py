@@ -21,15 +21,16 @@ class EmptyState(QWidget):
         parent=None,
         *,
         compact: bool = False,
+        selectable: bool = False,
     ) -> None:
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not selectable)
         self._icon_name = icon
         self._theme = "light"
         self._compact = bool(compact)
         self._icon_px = 36 if self._compact else 52
         lay = QVBoxLayout(self)
-        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.setAlignment(Qt.AlignmentFlag.AlignVCenter if selectable else Qt.AlignmentFlag.AlignCenter)
         lay.setSpacing(6 if self._compact else 10)
         lay.setContentsMargins(16, 16, 16, 16)
         self._icon = QLabel()
@@ -43,6 +44,12 @@ class EmptyState(QWidget):
             "empty_state_hint_compact" if self._compact else "empty_state_hint")
         self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._hint.setWordWrap(True)
+        if selectable:
+            for label in (self._title, self._hint):
+                label.setTextFormat(Qt.TextFormat.PlainText)
+                label.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard)
+            self._title.setWordWrap(True)
         lay.addStretch(1)
         lay.addWidget(self._icon)
         lay.addWidget(self._title)

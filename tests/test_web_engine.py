@@ -99,7 +99,8 @@ class _FakePage:
 
     def screenshot(self, **kw):
         if kw.get("path"):
-            open(kw["path"], "wb").write(self._png)
+            with open(kw["path"], "wb") as screenshot:
+                screenshot.write(self._png)
         return self._png
 
     @staticmethod

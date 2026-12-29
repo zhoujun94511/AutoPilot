@@ -894,3 +894,36 @@ def test_dialog_release_is_idempotent(monkeypatch):
     assert stub._owned_ctx is None
     assert stub._reused_ctx is None
     assert stub._released is True
+
+def test_pack_uses_current_draft_bytes_and_audits_only_this_release(tmp_path):
+    import io
+    import json
+    from zipfile import ZipFile
+
+    from autopilot.authoring.codegen import save_draft_tc
+    from autopilot.authoring.contract import GeneratedStep
+    from autopilot.authoring.gate import ReleaseApproval, pending_drafts
+    from autopilot.mgmt.pack import zip_project_dir
+
+    draft = AuthoringDraft(title="Order status", platform="http", steps=[
+        GeneratedStep(keyword_id="http_assert_status", params={"expected": "200"}),
+    ])
+    path = save_draft_tc(draft, tmp_path)
+    record_gate_result(path, assert_local_dry_run_passed(path, session_verified=True, goal_completed=True))
+    assert zip_project_dir(str(tmp_path))
+    path.write_bytes(path.read_bytes().replace(b"200", b"404"))
+    assert path.relative_to(tmp_path).as_posix() in pending_drafts(tmp_path)
+    target = tmp_path / "regression.tc.yml"
+    path.rename(target)
+    pending = pending_drafts(tmp_path)
+    assert list(pending) == [target.name]
+    with pytest.raises(ValueError, match="重新确认"):
+        zip_project_dir(str(tmp_path))
+    approval = ReleaseApproval("user-1", "2026-11-23T12:00:00Z", pending)
+    with ZipFile(io.BytesIO(zip_project_dir(str(tmp_path), authoring_approval=approval))) as zipped:
+        proof = json.loads(zipped.read(f"{tmp_path.name}/_authoring_release.json"))
+    assert proof == {"approved_by": "user-1", "approved_at": approval.approved_at, "cases": pending}
+    assert pending_drafts(tmp_path) == pending
+    target.write_bytes(target.read_bytes().replace(b"404", b"503"))
+    with pytest.raises(ValueError, match="重新确认"):
+        zip_project_dir(str(tmp_path), authoring_approval=approval)

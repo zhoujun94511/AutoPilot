@@ -36,6 +36,7 @@ _log = logging.getLogger(__name__)
 # getprop 键、组件名等：单 token，禁止空白与 shell 元字符
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/=@+\-]+$")
 _ANDROID_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._]*$")
+_IOS_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
 _INPUT_META_RE = re.compile(r"[;&|`$<>\n\r]")
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+\-.]*://[^\s'\"\\]+$")
 _BUNDLE_DIR = _REPO_ROOT / "resources" / "re_adb"
@@ -74,7 +75,7 @@ def _extract_bundle() -> Optional[Path]:
         _log.warning("adb: bundle 缺失: %s", archive)
         return None
     _EXTRACT_DIR.mkdir(parents=True, exist_ok=True)
-    from autopilot.runtime.safe_zip import safe_extractall
+    from ..runtime.safe_zip import safe_extractall
 
     with zipfile.ZipFile(archive) as zf:
         safe_extractall(zf, _EXTRACT_DIR)
@@ -148,6 +149,14 @@ def require_android_package(value: str) -> str:
     s = str(value or "").strip()
     if not s or not _ANDROID_PKG_RE.fullmatch(s):
         raise ValueError(f"非法 Android 包名（AUD-2026-10）: {s[:80]!r}")
+    return s
+
+
+def require_ios_bundle_id(value: str) -> str:
+    """校验 iOS CFBundleIdentifier（RFC 1034 UTI，允许字母、数字、点、下划线与连字符 '-'）。"""
+    s = str(value or "").strip()
+    if not s or not _IOS_BUNDLE_ID_RE.fullmatch(s):
+        raise ValueError(f"非法 iOS Bundle ID（AUD-2026-10）: {s[:80]!r}")
     return s
 
 

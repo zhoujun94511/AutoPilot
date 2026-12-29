@@ -13,12 +13,11 @@ config 不整目录隐藏：其下 DataConfig.properties 是数据配置，仍�
 from __future__ import annotations
 
 import os
-import time
-from typing import Optional
+from typing import Optional, cast
 
-from PyQt6.QtCore import pyqtSignal, QModelIndex, QSortFilterProxyModel, Qt
+from PyQt6.QtCore import QCoreApplication, QEvent, pyqtBoundSignal, pyqtSignal, QModelIndex, QSortFilterProxyModel, Qt
 from PyQt6.QtGui import QFileSystemModel, QColor, QPainter
-from PyQt6.QtWidgets import QApplication, QTreeView
+from PyQt6.QtWidgets import QTreeView
 
 from ..actions import qicon
 from ..theme import semantic_color
@@ -256,6 +255,13 @@ class _ProjectFilter(QSortFilterProxyModel):
             # noinspection PyUnresolvedReferences
             self.checkedChanged.emit()
 
+    def prune_missing_checks(self) -> None:
+        present = {key: path for key, path in self._checked.items() if os.path.isfile(path)}
+        if len(present) != len(self._checked):
+            self._checked = present
+            self.layoutChanged.emit()
+            cast(pyqtBoundSignal, self.checkedChanged).emit()
+
     def all_case_paths(self) -> list:
         """当前过滤条件下工程内全部可见用例路径。"""
         if not self._project:
@@ -412,17 +418,35 @@ class ProjectTree(QTreeView):
     deleteRequested = pyqtSignal()      # Delete：请主窗口走删除
     checkedChanged = pyqtSignal()       # 勾选用例集变化（转发自代理）
 
+    def _create_file_model(self) -> QFileSystemModel:
+        model = QFileSystemModel(self)
+        model.setNameFilters(PROJECT_FILE_FILTERS)
+        model.setNameFilterDisables(False)
+        cast(pyqtBoundSignal, model.directoryLoaded).connect(self._prefetch_children)
+        return model
+
+    def _replace_file_model(self) -> None:
+        self.setRootIndex(QModelIndex())
+        old_model = self._fs
+        self._fs = self._create_file_model()
+        self._proxy._fs = self._fs
+        self._proxy.setSourceModel(self._fs)
+        old_model.directoryLoaded.disconnect(self._prefetch_children)
+        old_model.deleteLater()
+        # 目录操作可能从 Qt 槽内发起，必须在操作前释放监视器。
+        QCoreApplication.sendPostedEvents(old_model, QEvent.Type.DeferredDelete.value)
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("project_tree")
-        self._fs = QFileSystemModel(self)
-        self._fs.setNameFilters(PROJECT_FILE_FILTERS)
-        self._fs.setNameFilterDisables(False)     # 非匹配文件隐藏，而非置灰
+        self._fs = self._create_file_model()
         self._proxy = _ProjectFilter(self._fs, self)
         self.setModel(self._proxy)
         self._root: Optional[str] = None
         self._path_root = ""
         self._model_root = ""
+        self._expanded_after_refresh: set[str] = set()
+        self._selected_after_refresh = ""
         for col in (1, 2, 3):  # 隐藏大小/类型/修改时间列
             self.hideColumn(col)
         self.setHeaderHidden(True)
@@ -433,12 +457,9 @@ class ProjectTree(QTreeView):
         self.doubleClicked.connect(self._emit_activated)
         # noinspection PyUnresolvedReferences
         self._proxy.checkedChanged.connect(self.checkedChanged)   # 转发勾选变化
-        # 预取整棵工程子树（独立于代理过滤），否则懒加载下过滤看不到未展开目录里的文件
-        # noinspection PyUnresolvedReferences
-        self._fs.directoryLoaded.connect(self._prefetch_children)
 
     def _prefetch_children(self, path: str) -> None:
-        if not self._root:
+        if not self._root or self.sender() is not self._fs:
             return
         rp = os.path.normcase(_model_path(self._root))
         np = os.path.normcase(os.path.normpath(path))
@@ -454,53 +475,38 @@ class ProjectTree(QTreeView):
                     continue
                 if self._fs.canFetchMore(ch):
                     self._fs.fetchMore(ch)   # 触发其 directoryLoaded → 级联加载
+        self._restore_refreshed_view()
 
     def set_root(self, path: str) -> None:
         previous = self._root
-        self._root = path
         valid = bool(path) and os.path.isdir(path)
-        if valid and previous and _norm_path(previous) != _norm_path(path):
-            # 切换到另一个工程时，旧工程的勾选不能带入新工程。
-            self._proxy.clear_checks()
+        changed_project = bool(previous and valid and _norm_path(previous) != _norm_path(path))
+        self._root = path if valid else ""
+        self._expanded_after_refresh.clear()
+        self._selected_after_refresh = ""
+        if previous and (changed_project or not valid):
+            if changed_project:
+                self._proxy.clear_checks()
+            self._proxy.set_active(False)
+            self._replace_file_model()
         self._proxy.set_active(valid)
         if valid:
-            # 以「工程目录」为根节点：root 设到其父目录，代理只放行工程目录本身
-            model_path = _model_path(path)
-            self._path_root, self._model_root = path, model_path
-            parent = os.path.dirname(model_path) or model_path
-            self._proxy.set_project(model_path)
-            self._fs.setRootPath(model_path)
-            self.setRootIndex(self._proxy.mapFromSource(self._fs.index(parent)))
-            self.expandToDepth(0)       # 展开工程根，直接露出其内容
+            self._bind_file_model(path)
         else:
-            # 无工程：不挂任何根，配合代理全拒 → 树彻底空白，只显示「未打开工程」占位
             self._proxy.set_project("")
-            # 释放 QFileSystemModel 对旧工程目录的监视。Windows 下如果
-            # 仍挂着旧根就直接重命名工程目录，目录改名可能被模型的目录
-            # 监视句柄阻断，或改名后继续回调旧路径。
-            self._fs.setRootPath("")
-            self.setRootIndex(QModelIndex())
-            if previous:
-                # 仅 setRootPath("") 在 Windows 下不会立刻释放 QFileSystemWatcher/QFileInfoGatherer
-                # 对旧工程目录的句柄；重建 QFileSystemModel 并销毁旧实例才能彻底解除占用。
-                old_fs = self._fs
-                new_fs = QFileSystemModel(self)
-                new_fs.setNameFilters(PROJECT_FILE_FILTERS)
-                new_fs.setNameFilterDisables(False)
-                # noinspection PyUnresolvedReferences
-                new_fs.directoryLoaded.connect(self._prefetch_children)
-                self._fs = new_fs
-                self._proxy._fs = new_fs
-                self._proxy.setSourceModel(new_fs)
-                try:
-                    # noinspection PyUnresolvedReferences
-                    old_fs.directoryLoaded.disconnect(self._prefetch_children)
-                except (TypeError, RuntimeError):
-                    pass
-                old_fs.setParent(None)
-                old_fs.deleteLater()
-            self._proxy.invalidateFilter()
-        self.viewport().update()        # 触发空态提示重绘
+        viewport = self.viewport()
+        if viewport is not None:
+            viewport.update()
+
+    def _bind_file_model(self, path: str) -> None:
+        # 根索引显示工程目录本身，筛选器隐藏其同级目录。
+        model_path = _model_path(path)
+        self._path_root, self._model_root = path, model_path
+        parent = os.path.dirname(model_path) or model_path
+        self._proxy.set_project(model_path)
+        self._fs.setRootPath(model_path)
+        self.setRootIndex(self._proxy.mapFromSource(self._fs.index(parent)))
+        self.expandToDepth(0)
 
     def paintEvent(self, e) -> None:
         super().paintEvent(e)
@@ -511,9 +517,12 @@ class ProjectTree(QTreeView):
 
     def _draw_hint(self, text: str) -> None:
         color = semantic_color("hint", settings.ui_theme())
-        p = QPainter(self.viewport())
+        viewport = self.viewport()
+        if viewport is None:
+            return
+        p = QPainter(viewport)
         p.setPen(QColor(color))
-        r = self.viewport().rect().adjusted(16, 0, -16, 0)
+        r = viewport.rect().adjusted(16, 0, -16, 0)
         p.drawText(r, int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap), text)
         p.end()
 
@@ -562,16 +571,13 @@ class ProjectTree(QTreeView):
             self.fileActivated.emit(self._logical_path(path))
 
     def refresh(self) -> None:
-        """强制重扫工程目录（外部新增用例等文件时有效）。
-
-        旧实现仅重复 set_root(同路径)，Qt 不会重读磁盘，等于空操作。
-        """
-        if not self._root or not os.path.isdir(self._root):
+        """重建目录缓存，并在目录加载时恢复可见选中项和展开状态。"""
+        if not self._root:
             return
-        root = _model_path(self._root)
-        parent = os.path.dirname(root) or root
-
-        expanded: set[str] = set()
+        if not os.path.isdir(self._root):
+            self.set_root("")
+            self.clear_checks()
+            return
 
         def collect_expanded(proxy_idx: QModelIndex) -> None:
             if not proxy_idx.isValid():
@@ -580,46 +586,37 @@ class ProjectTree(QTreeView):
                 child = self._proxy.index(r, 0, proxy_idx)
                 if self.isExpanded(child):
                     src = self._proxy.mapToSource(child)
-                    expanded.add(os.path.normcase(self._fs.filePath(src)))
+                    self._expanded_after_refresh.add(self._fs.filePath(src))
                 collect_expanded(child)
 
         collect_expanded(self.rootIndex())
+        self._expanded_after_refresh = {path for path in self._expanded_after_refresh if os.path.isdir(path)}
+        selected = self.currentIndex()
+        if selected.isValid():
+            path = self._fs.filePath(self._proxy.mapToSource(selected))
+            self._selected_after_refresh = path if os.path.exists(path) else ""
+        self._replace_file_model()
+        self._bind_file_model(self._root)
+        viewport = self.viewport()
+        if viewport is not None:
+            viewport.update()
 
-        self._fs.setRootPath("")
-        self._proxy.invalidateFilter()
-        self._fs.setRootPath(root)
-        self._proxy.set_project(root)
-        self.setRootIndex(self._proxy.mapFromSource(self._fs.index(parent)))
+    def _restore_refreshed_view(self) -> None:
+        for path in sorted(self._expanded_after_refresh):
+            index = self._proxy.mapFromSource(self._fs.index(path))
+            if index.isValid():
+                self.expand(index)
+                self._expanded_after_refresh.discard(path)
+        if self._selected_after_refresh:
+            index = self._proxy.mapFromSource(self._fs.index(self._selected_after_refresh))
+            if index.isValid():
+                self._selected_after_refresh = ""
+                self.setCurrentIndex(index)
 
-        app = QApplication.instance()
-        if app is not None:
-            deadline = time.monotonic() + 2.0
-            root_idx = self._fs.index(root)
-            while time.monotonic() < deadline:
-                app.processEvents()
-                if self._fs.rowCount(root_idx) > 0 or self._fs.canFetchMore(root_idx):
-                    break
-
-        self._prefetch_children(root)
-        if app is not None:
-            for _ in range(80):
-                app.processEvents()
-
-        self.expandToDepth(0)
-
-        def restore_expanded(proxy_idx: QModelIndex) -> None:
-            if not proxy_idx.isValid():
-                return
-            for r in range(self._proxy.rowCount(proxy_idx)):
-                child = self._proxy.index(r, 0, proxy_idx)
-                src = self._proxy.mapToSource(child)
-                fp = os.path.normcase(self._fs.filePath(src))
-                if fp in expanded:
-                    self.expand(child)
-                restore_expanded(child)
-
-        restore_expanded(self.rootIndex())
-        self.viewport().update()
+    def currentChanged(self, current: QModelIndex, previous: QModelIndex) -> None:
+        super().currentChanged(current, previous)
+        if current.isValid():
+            self._selected_after_refresh = ""
 
     def checked_paths(self) -> list:
         """已勾选用例(.tc)的真实路径列表（供「批量运行」）。"""
@@ -627,6 +624,9 @@ class ProjectTree(QTreeView):
 
     def clear_checks(self) -> None:
         self._proxy.clear_checks()
+
+    def prune_missing_checks(self) -> None:
+        self._proxy.prune_missing_checks()
 
     def rebase_paths(self, old: str, new: str) -> None:
         self._proxy.rebase_paths(old, new)

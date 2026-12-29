@@ -4,6 +4,10 @@ Database：真实 SQLite 端到端（建表→插入→查询→取数据→行�
 Redis/SSH/FTP：注入 Fake 客户端验证派发与 OUT 回写。
 """
 
+from pathlib import Path
+
+import pytest
+
 import os
 import sys
 
@@ -23,7 +27,7 @@ def step(kid, comment="", **params):
     return Step(kid, comment, params=[ParamValue(k, v) for k, v in params.items()])
 
 
-def test_database() -> bool:
+def test_database() -> None:
     ctx = ExecutionContext()
     tc = TestCase(name="db")
     tc.case.steps = [
@@ -49,7 +53,7 @@ def test_database() -> bool:
         res.counts().get("FAIL", 0) == 0
     print("Database(真实SQLite):", "✅" if ok else "❌", "行数=", ctx.get_var("cnt"),
           "第2行name=", ctx.get_var("name2"))
-    return ok
+    assert ok
 
 
 class FakeRedis:
@@ -60,7 +64,7 @@ class FakeRedis:
     def close(self): pass
 
 
-def test_redis() -> bool:
+def test_redis() -> None:
     ctx = ExecutionContext()
     ctx.redis_factory = lambda _ip, _port, _pwd, _db: FakeRedis()
     tc = TestCase(name="redis")
@@ -76,7 +80,7 @@ def test_redis() -> bool:
     ok = ctx.get_var("out") == "v1" and ctx.get_var("out2") is None and \
         res.counts().get("FAIL", 0) == 0
     print("Redis(Fake):", "✅" if ok else "❌", "取值=", ctx.get_var("out"))
-    return ok
+    assert ok
 
 
 class FakeSSH:
@@ -89,7 +93,7 @@ class FakeSSH:
     def close(self): pass
 
 
-def test_ssh() -> bool:
+def test_ssh() -> None:
     ctx = ExecutionContext()
     ctx.ssh_factory = lambda _ip, _port, _user, _pwd: FakeSSH()
     tc = TestCase(name="ssh")
@@ -101,7 +105,7 @@ def test_ssh() -> bool:
     res = Executor(ctx, fault_strategy=FaultStrategy.STOP).run_testcase(tc)
     ok = ctx.get_var("cmdout") == "out:ls /tmp" and res.counts().get("FAIL", 0) == 0
     print("SSH(Fake):", "✅" if ok else "❌", "结果=", ctx.get_var("cmdout"))
-    return ok
+    assert ok
 
 
 class FakeFTP:
@@ -112,7 +116,7 @@ class FakeFTP:
     def quit(self): pass
 
 
-def test_ftp() -> bool:
+def test_ftp() -> None:
     import tempfile
     tmp = tempfile.mkdtemp()
     src = os.path.join(tmp, "up.txt")
@@ -133,13 +137,13 @@ def test_ftp() -> bool:
     res = Executor(ctx, fault_strategy=FaultStrategy.STOP).run_testcase(tc)
     down = os.path.join(tmp, "down.txt")
     ok = (fake.stored.get("STOR remote.txt") == b"hello ftp"
-          and os.path.exists(down) and open(down, "rb").read() == b"downloaded"
+          and os.path.exists(down) and Path(down).read_bytes() == b"downloaded"
           and res.counts().get("FAIL", 0) == 0)
     print("FTP(Fake):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_redis_dbindex_delmode() -> bool:
+def test_redis_dbindex_delmode() -> None:
     """redis dbIndex 生效(切分片) + del 模糊匹配前缀批量删（修断参数）。"""
     class FakeRedis2:
         def __init__(self):
@@ -174,10 +178,10 @@ def test_redis_dbindex_delmode() -> bool:
           and "x:1" in fake.store                          # 非前缀保留
           and res.counts().get("FAIL", 0) == 0)
     print("Redis dbIndex/delMode(切分片/模糊删):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_database_maxtimeout() -> bool:
+def test_database_maxtimeout() -> None:
     """database_query.maxTimeOut：结果空时轮询重试到有数据（修断参数）。"""
     from autopilot.keywords.data import database as db
 
@@ -198,14 +202,11 @@ def test_database_maxtimeout() -> bool:
     out2 = db.database_query(ctx2, alias="d1", sql="x", data_set="rows", maxTimeOut="")
     ok = ok and out2["rows"] == []
     print("database maxTimeOut(空则轮询重试):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_database(), test_redis(), test_ssh(), test_ftp(),
-              test_redis_dbindex_delmode(), test_database_maxtimeout()])
-    print("\n总结:", "✅ 全部通过" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

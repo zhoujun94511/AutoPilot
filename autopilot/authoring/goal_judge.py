@@ -13,7 +13,12 @@ from typing import Any
 
 from .contract import AuthoringError, GeneratedStep
 from .llm_client import ChatFn, complete_json
-from .secrets import collect_secret_map, mask_history_row, mask_text
+from .secrets import (
+    collect_secret_map,
+    mask_history_row,
+    mask_text,
+    secret_placeholder,
+)
 
 
 def goal_judge_mode() -> str:
@@ -81,6 +86,53 @@ def heuristic_goal_judge(
     }
 
 
+_STEP_SECRET_HINT_RE = re.compile(
+    r"密码|口令|密钥|验证码|passwd|password|secret|token|otp|api[_-]?key|apikey|authorization|cookie",
+    re.IGNORECASE,
+)
+
+
+def _merge_judge_secret_map(
+    natural_language: str,
+    recorded: list[GeneratedStep],
+    secret_map: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """合并会话已知 secret_map、NL 内嵌凭据与步骤中的密码/敏感输入值。"""
+    merged: dict[str, str] = {
+        str(k): str(v) for k, v in (secret_map or {}).items() if k and v
+    }
+    next_idx = len(merged) + 1
+
+    def _register(val: str) -> None:
+        nonlocal next_idx
+        s = (val or "").strip()
+        if not s or s in merged or s.startswith("__AP_SECRET_"):
+            return
+        merged[s] = secret_placeholder(next_idx)
+        next_idx += 1
+
+    extra: list[str] = []
+    for step in recorded or []:
+        params = step.params or {}
+        step_hint = _STEP_SECRET_HINT_RE.search(
+            f"{step.keyword_id or ''} {step.comment or ''}"
+        )
+        for key, raw_val in params.items():
+            if raw_val is None:
+                continue
+            sval = str(raw_val)
+            extra.append(sval)
+            key_s = str(key or "")
+            if _STEP_SECRET_HINT_RE.search(key_s):
+                _register(sval)
+            elif step_hint and key_s.lower() in {"text", "value", "input", "data", "body"}:
+                _register(sval)
+
+    for raw_val in collect_secret_map(natural_language, extra):
+        _register(raw_val)
+    return merged
+
+
 def maybe_llm_goal_judge(
     *,
     natural_language: str,
@@ -90,16 +142,14 @@ def maybe_llm_goal_judge(
     chat: ChatFn | None,
     platform: str = "",
     target_confirmed: bool = False,
+    secret_map: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """未完成时可选补一刀文本判定；失败则返回 None，由启发式兜底。"""
-    if goal_completed or chat is None or goal_judge_mode() != "llm":
+    if goal_completed or goal_judge_mode() != "llm":
         return None
-    extra: list[str] = []
-    for step in (recorded or [])[:20]:
-        for val in (step.params or {}).values():
-            if val is not None:
-                extra.append(str(val))
-    secret_map = collect_secret_map(natural_language, extra)
+    effective_secret_map = _merge_judge_secret_map(
+        natural_language, recorded, secret_map
+    )
     steps = [
         mask_history_row(
             {
@@ -107,7 +157,7 @@ def maybe_llm_goal_judge(
                 "comment": s.comment,
                 "params": dict(s.params or {}),
             },
-            secret_map,
+            effective_secret_map,
         )
         for s in (recorded or [])[:20]
     ]
@@ -117,9 +167,9 @@ def maybe_llm_goal_judge(
         "不要改写步骤。不确定时 passed=false。\n\n"
         f"平台：{(platform or '').strip() or '未指定'}\n"
         f"目标动作已确认：{'是' if target_confirmed else '否'}\n"
-        f"用户目标：\n{mask_text((natural_language or '').strip(), secret_map)}\n\n"
+        f"用户目标：\n{mask_text((natural_language or '').strip(), effective_secret_map)}\n\n"
         f"已成功步骤：\n{steps}\n\n"
-        f"编写警告：\n{[mask_text(str(w), secret_map) for w in (warnings or [])[-8:]]}\n"
+        f"编写警告：\n{[mask_text(str(w), effective_secret_map) for w in (warnings or [])[-8:]]}\n"
     )
     try:
         data = complete_json(prompt, chat=chat, purpose="planning")
@@ -150,6 +200,7 @@ def judge_authoring_goal(
     chat: ChatFn | None = None,
     platform: str = "",
     target_confirmed: bool = False,
+    secret_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """返回裁判字典；不得改写已记录步骤，但 ``passed=false`` 应阻止上传。"""
     if not goal_judge_enabled():
@@ -162,6 +213,7 @@ def judge_authoring_goal(
         chat=chat,
         platform=platform,
         target_confirmed=target_confirmed,
+        secret_map=secret_map,
     )
     if llm is not None:
         return llm

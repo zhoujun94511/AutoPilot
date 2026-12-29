@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 
-def _platform_root() -> Path | None:
+
+def _platform_root() -> Path:
     root = Path(__file__).resolve().parents[1].parent / "Autopilot-Platform"
-    return root if root.is_dir() else None
+    if not root.is_dir():
+        pytest.skip("Autopilot-Platform checkout is required for Web engine parity")
+    return root
 
 
 def test_runner_execute_injects_web_engine_selenium():
@@ -21,8 +25,6 @@ def test_runner_execute_injects_web_engine_selenium():
 
 def test_platform_runner_execute_web_engine_parity():
     plat = _platform_root()
-    if plat is None:
-        return
     ide_src = (
         Path(__file__).resolve().parents[1] / "autopilot" / "runner" / "execute.py"
     ).read_text(encoding="utf-8")
@@ -41,8 +43,6 @@ def test_platform_runner_execute_web_engine_parity():
 
 def test_platform_job_schema_has_web_engine_field():
     plat = _platform_root()
-    if plat is None:
-        return
     schemas = (plat / "autopilot_platform" / "core" / "schemas.py").read_text(
         encoding="utf-8"
     )

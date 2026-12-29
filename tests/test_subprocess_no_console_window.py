@@ -174,8 +174,14 @@ def test_settings_harden_permissions_goes_through_hidden_runner(monkeypatch, tmp
 
     target = tmp_path / "settings.json"
     target.write_text("{}", encoding="utf-8")
-    calls: list[list[str]] = []
-    monkeypatch.setattr(subproc, "run", lambda cmd, **_k: calls.append(list(cmd)))
+    calls = []
+
+    def capture(cmd, **options):
+        assert options["stdout"] == options["stderr"] == subprocess.DEVNULL
+        assert not options.get("capture_output") and not options.get("text")
+        calls.append(cmd)
+
+    monkeypatch.setattr(subproc, "run", capture)
     monkeypatch.setattr(
         subproc.subprocess,
         "run",

@@ -30,7 +30,7 @@ def test_heal_prefers_fresh_candidates(tmp_path, monkeypatch):
     ctx.vars["__project_path__"] = str(tmp_path)
     project = tmp_path
 
-    from autopilot.intent.bindings import upsert_step_binding
+    from autopilot.intent.bindings import intent_signature, upsert_step_binding
 
     bad = "xpath:://*[@text='BAD']"
     good = "xpath:://*[@text='Wi-Fi']"
@@ -39,6 +39,7 @@ def test_heal_prefers_fresh_candidates(tmp_path, monkeypatch):
         "lc-heal",
         "s1",
         platform="android",
+        signature=intent_signature('assert', 'Wi-Fi', "", '', 'ui'),
         keyword_id="mobile_verify_element_existed",
         params={"locator": bad, "isExisted": "true", "timeout": "1000"},
         candidates=[

@@ -52,8 +52,13 @@ class MgmtConnectDialog(QDialog):
         )
         if settings.mc_project_id():
             self.project_id.setEditText(settings.mc_project_id())
-        self.org_id = QLineEdit(settings.mc_org_id() if hasattr(settings, "mc_org_id") else "")
+        initial_org = settings.mc_org_id() if hasattr(settings, "mc_org_id") else ""
+        self._initial_org_id = initial_org.strip()
+        self._org_id_edited = False
+        self.org_id = QLineEdit(initial_org)
         self.org_id.setPlaceholderText("可选；多组织时填写当前组织")
+        # noinspection PyUnresolvedReferences
+        self.org_id.textEdited.connect(self._on_org_id_edited)
         self.token = QLineEdit(settings.mc_api_token())
         self.token.setEchoMode(QLineEdit.EchoMode.Password)
         self.web_url = QLineEdit(settings.mc_web_url() if hasattr(settings, "mc_web_url") else "")
@@ -134,19 +139,57 @@ class MgmtConnectDialog(QDialog):
             self.project_id.setEditText(cur)
         self.project_id.blockSignals(False)
 
+    def _on_org_id_edited(self, _text: str = "") -> None:
+        self._org_id_edited = True
+
+    def _has_explicit_org_id(self) -> bool:
+        org_text = self.org_id.text().strip()
+        if not org_text:
+            return False
+        return bool(self._org_id_edited or org_text != self._initial_org_id)
+
     def _persist_form(self, *, clear_session: bool) -> None:
         from ...runtime import settings
         from ...runtime.platform_deploy import platform_url_locked
+
+        prev_user = settings.mc_username().strip()
+        prev_url = settings.mc_server_url().strip().rstrip("/")
+        new_user = self.username.text().strip()
+        new_url = (
+            prev_url
+            if platform_url_locked()
+            else self.url.text().strip().rstrip("/")
+        )
+        user_switched = bool(prev_user and new_user != prev_user)
+        url_switched = bool(prev_url and new_url != prev_url)
+        explicit_org = self._has_explicit_org_id()
+
+        if user_switched or url_switched:
+            if prev_user:
+                deleter = getattr(settings, "delete_mc_keyring_password", None)
+                if callable(deleter):
+                    deleter(prev_user)
+                elif hasattr(settings, "_mc_keyring_store"):
+                    settings._mc_keyring_store(prev_user, "")
+            if user_switched:
+                settings.set_mc_password("")
 
         if not platform_url_locked():
             settings.set_mc_server_url(self.url.text())
         if hasattr(settings, "set_mc_web_url"):
             settings.set_mc_web_url(self.web_url.text())
-        settings.set_mc_username(self.username.text())
+        settings.set_mc_username(new_user)
         settings.set_mc_password(self.password.text())
         settings.set_mc_project_id(self._selected_project_id())
         if hasattr(settings, "set_mc_org_id"):
-            settings.set_mc_org_id(self.org_id.text())
+            if (user_switched or url_switched) and not explicit_org:
+                self.org_id.clear()
+                settings.set_mc_org_id("")
+                self._initial_org_id = ""
+                self._org_id_edited = False
+            else:
+                settings.set_mc_org_id(self.org_id.text())
+                self._initial_org_id = self.org_id.text().strip()
         settings.set_mc_api_token(self.token.text())
         if clear_session:
             settings.clear_mc_session()
@@ -171,8 +214,8 @@ class MgmtConnectDialog(QDialog):
         from ...mgmt import MgmtClient, MgmtClientError, ensure_user_session, login_and_persist, mgmt_error_message
         from ...runtime import settings
 
-        self._persist_form(clear_session=False)
         url = self.url.text().strip().rstrip("/")
+        explicit_org = self._has_explicit_org_id()
         try:
             with MgmtClient(url) as c:
                 h = c.health()
@@ -180,14 +223,34 @@ class MgmtConnectDialog(QDialog):
                 base_url=url,
                 username=self.username.text().strip(),
                 password=self.password.text(),
+                keep_org_id=explicit_org,
             )
+            self._persist_form(clear_session=False)
             client, jwt = ensure_user_session(require=True)
             try:
                 if jwt:
                     me = client.me()
                     role = str(me.get("role") or settings.mc_user_role() or "operator")
                     self._apply_role_ui(role)
-                    projects = client.list_projects()
+                    try:
+                        projects = client.list_projects()
+                    except MgmtClientError as exc:
+                        if (
+                            int(getattr(exc, "status_code", 0) or 0) == 403
+                            and not explicit_org
+                            and hasattr(settings, "mc_org_id")
+                            and settings.mc_org_id()
+                        ):
+                            self.org_id.clear()
+                            settings.set_mc_org_id("")
+                            self._initial_org_id = ""
+                            retry_client = MgmtClient(url, jwt=jwt)
+                            try:
+                                projects = retry_client.list_projects()
+                            finally:
+                                retry_client.close()
+                        else:
+                            raise
                     self._fill_projects(projects)
                     tip = (
                         f"健康检查：{h.get('status', h)}\n"

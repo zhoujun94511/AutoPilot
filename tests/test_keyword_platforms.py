@@ -1,5 +1,7 @@
 """关键字平台元数据 + iOS 策略共用层回归（离线）。"""
 
+import pytest
+
 import os
 import sys
 
@@ -11,7 +13,7 @@ except Exception:
     pass
 
 
-def test_android_only_grey() -> bool:
+def test_android_only_grey() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.keyword_platforms import platform_mismatch_reason, target_platforms
 
@@ -35,10 +37,10 @@ def test_android_only_grey() -> bool:
         and "ios" in target_platforms(touch)
     )
     print("Android-only 灰显元数据:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_webui_web_only() -> bool:
+def test_webui_web_only() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.keyword_platforms import platform_mismatch_reason, target_platforms
 
@@ -52,10 +54,10 @@ def test_webui_web_only() -> bool:
         and bool(platform_mismatch_reason("ios", sample))
     )
     print("WebUI 仅 Web:", "OK" if ok else "FAIL", sample.keyword_id if sample else "?")
-    return ok
+    assert ok
 
 
-def test_ios_strategies_shared() -> bool:
+def test_ios_strategies_shared() -> None:
     from autopilot.mobile.ios_strategies import (
         attr_find_strategies, dedupe_strategies, text_find_strategies,
     )
@@ -70,13 +72,11 @@ def test_ios_strategies_shared() -> bool:
     attrs = attr_find_strategies("label", "Go", wda_first=True)
     ok = ok and attrs[0].by == "link text" and attrs[0].value == "label=Go"
     print("ios_strategies 共用层:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_android_only_grey(), test_webui_web_only(), test_ios_strategies_shared()])
-    print("\n总结:", "OK" if ok else "FAIL")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

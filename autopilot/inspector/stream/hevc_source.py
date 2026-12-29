@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Callable, Optional
 
 from .base import ScreenSource
+from .mirror_dependencies import create_video_decoder, MirrorSetupError
 
 _log = logging.getLogger(__name__)
 
@@ -37,17 +39,21 @@ class HevcScreenSource(ScreenSource):
         udid: str,
         max_width: int = 1080,
         fallback_grab: Optional[Callable[[], bytes]] = None,
+        session=None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._udid = (udid or "").strip()
         self._max_width = int(max_width or 0)
         self._fallback_grab = fallback_grab
+        self._shared_session = session
+        self._lock = threading.Lock()
         self._stream = None
 
     def stop(self) -> None:
-        self._stop = True
-        stream = self._stream
+        with self._lock:
+            self._stop = True
+            stream = self._stream
         if stream is not None:
             # noinspection PyBroadException
             try:
@@ -62,12 +68,17 @@ class HevcScreenSource(ScreenSource):
             return
         try:
             self._run_capture()
+        except MirrorSetupError as exc:
+            self.setup_failed = True
+            if not self._stop:
+                self._fail(str(exc))
         except Exception as exc:  # noqa: BLE001
             if not self._stop:
                 self._fail(str(exc))
         finally:
-            stream = self._stream
-            self._stream = None
+            with self._lock:
+                stream = self._stream
+                self._stream = None
             if stream is not None:
                 # noinspection PyBroadException
                 try:
@@ -76,17 +87,26 @@ class HevcScreenSource(ScreenSource):
                     pass
 
     def _run_capture(self) -> None:
-        try:
-            # noinspection PyPackageRequirements
-            import av
-        except ImportError as exc:
-            raise RuntimeError(f"缺少 PyAV，无法解码 HEVC：{exc}") from exc
+        with self._lock:
+            if self._stop:
+                return
+        decoder = create_video_decoder("hevc")
         from ...mobile.ios_hevc import IosHevcStream, annexb_access_unit
 
-        stream = IosHevcStream(self._udid)
-        self._stream = stream
+        stream = (
+            IosHevcStream(self._udid, session=self._shared_session)
+            if self._shared_session is not None
+            else IosHevcStream(self._udid)
+        )
+        with self._lock:
+            if self._stop:
+                return
+            self._stream = stream
         stream.start()
-        decoder = av.CodecContext.create("hevc", "r")
+        with self._lock:
+            if self._stop:
+                stream.stop()
+                return
         got_frame = False
         while not self._stop:
             unit = stream.read(0.5)
@@ -106,7 +126,7 @@ class HevcScreenSource(ScreenSource):
                 if not got_frame:
                     got_frame = True
                     _log.info("iOS HEVC 首帧 %sx%s", img.width(), img.height())
-                self.frame.emit(img)
+                self.publish_frame(img)
         if not self._stop:
             raise RuntimeError(
                 "HEVC 采集中断（无首帧）" if not got_frame else "HEVC 采集中断"

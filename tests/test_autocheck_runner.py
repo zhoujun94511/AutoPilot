@@ -109,20 +109,34 @@ def test_shadow_checker_respects_nonlocal_and_global():
     assert set(runner._scope_binds(inner)) == {"actual_local"}
 
 
-def test_pytest_assertions_are_executed(tmp_path, monkeypatch):
+def test_pytest_assertions_are_executed(tmp_path, monkeypatch, capsys):
     runner = _load_runner()
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()
-    (tests_dir / "test_real_assertion.py").write_text(
-        'def test_assertion():\n    assert 1 == 2, "must be executed"\n', encoding="utf-8")
+    runtime_skip = 'def test_optional():\n    pytest.skip("optional dependency unavailable")\n'
+    assertion = 'def test_assertion():\n    assert 1 == 2, "must be executed"\n'
+    script_entry = 'if __name__ == "__main__":\n    raise SystemExit(pytest.main([__file__]))\n'
+    suites = {
+        "test_real_assertion": ("FAIL", assertion + script_entry),
+        "test_module_skip": ("SKIP", 'pytest.importorskip("autocheck_nonexistent_dependency")\n'),
+        "test_runtime_skip": ("SKIP", runtime_skip),
+        "test_pass_and_skip": ("PASS", 'def test_available():\n    assert True\n' + runtime_skip),
+        "test_fail_and_skip": ("FAIL", assertion + runtime_skip),
+        "test_empty": ("FAIL", ""),
+    }
+    for name, (_, source) in suites.items():
+        (tests_dir / f"{name}.py").write_text("import pytest\n" + source, encoding="utf-8")
     monkeypatch.setattr(runner, "ROOT", str(tmp_path))
     monkeypatch.setattr(runner, "_venv_python", lambda _root: sys.executable)
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    result = runner.run_tests(timeout=30, suite_names=["test_real_assertion"])
-    assert result == (0, 1, 0, False)
+    result = runner.run_tests(timeout=30, suite_names=list(suites))
+    assert result == (1, 3, 2, False)
+    output = capsys.readouterr().out
+    for name, (outcome, _) in suites.items():
+        assert f"  {outcome}: {name}（" in output
     logs = list((tmp_path / "logs" / "autocheck").glob("*/test_real_assertion.log"))
     assert len(logs) == 1
-    assert "1 failed" in logs[0].read_text(encoding="utf-8")
+    assert "AssertionError: must be executed" in logs[0].read_text(encoding="utf-8")
 
 
 def test_selected_suites_only(tmp_path, monkeypatch):

@@ -62,7 +62,7 @@ def test_start_runner_prompt_multi_defaults_exclude():
     )
     assert prompt is not None
     assert prompt.scenario == SCENARIO_START_MULTI
-    assert "PHONE-1" in prompt.text
+    assert "PHONE-1" not in prompt.text
     assert "摘除" in prompt.text
     assert prompt.yes_text == "启动并摘除该机"
     assert prompt.no_text == "仍上报全部"
@@ -80,6 +80,7 @@ def test_start_runner_prompt_single_warns_but_allows():
     )
     assert prompt is not None
     assert prompt.scenario == SCENARIO_START_SINGLE
+    assert "ONLY-1" not in prompt.text
     assert "镜像" in prompt.text
     assert prompt.yes_text == "仍然启动"
     assert not prompt.no_text
@@ -96,10 +97,11 @@ def test_open_inspect_prompt_only_when_runner_reports_udid():
         runner_running=True, reports_udid=False, udid="A", kind="检视"
     ) is None
     prompt = open_inspect_prompt(
-        runner_running=True, reports_udid=True, udid="A", kind="镜像"
+        runner_running=True, reports_udid=True, udid="INSPECT-DEVICE", kind="镜像"
     )
     assert prompt is not None
     assert prompt.scenario == SCENARIO_OPEN_INSPECT
+    assert "INSPECT-DEVICE" not in prompt.text
     assert prompt.yes_text == "继续并摘除上报"
     assert prompt.no_text == "继续且保持上报"
     assert "镜像" in prompt.text

@@ -1,5 +1,7 @@
 """用例平台 lint 回归（离线）。"""
 
+import pytest
+
 import os
 import sys
 
@@ -11,7 +13,7 @@ except Exception:
     pass
 
 
-def test_xml_platforms_attribute() -> bool:
+def test_xml_platforms_attribute() -> None:
     from autopilot.metadata import load_catalog
 
     cat = load_catalog()
@@ -28,10 +30,10 @@ def test_xml_platforms_attribute() -> bool:
         and "ios" in touch.target_platforms
     )
     print("XML platforms 属性:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_lint_ios_case_with_android_keyword() -> bool:
+def test_lint_ios_case_with_android_keyword() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.case_platform_lint import lint_testcase
     from autopilot.model.testcase import Shell, Step, TestCase
@@ -45,10 +47,10 @@ def test_lint_ios_case_with_android_keyword() -> bool:
     issues = lint_testcase(tc, cat)
     ok = len(issues) == 1 and issues[0].keyword_id == "mobile_toast_verify"
     print("iOS 用例 lint Android-only:", "OK" if ok else "FAIL", issues)
-    return ok
+    assert ok
 
 
-def test_lint_skips_when_no_platform() -> bool:
+def test_lint_skips_when_no_platform() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.case_platform_lint import lint_testcase
     from autopilot.model.testcase import Shell, Step, TestCase
@@ -58,10 +60,10 @@ def test_lint_skips_when_no_platform() -> bool:
     tc.case = Shell("case", steps=[Step(keyword_id="mobile_presskey", is_run=True)])
     ok = lint_testcase(tc, cat) == []
     print("无 platform 跳过 lint:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_lint_ios_locator_resource_id() -> bool:
+def test_lint_ios_locator_resource_id() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.case_platform_lint import lint_testcase
     from autopilot.model.testcase import ParamValue, Shell, Step, TestCase
@@ -82,10 +84,10 @@ def test_lint_ios_locator_resource_id() -> bool:
         and "resource-id" in issues[0].reason
     )
     print("iOS 用例 resource-id 定位符 lint:", "OK" if ok else "FAIL", issues)
-    return ok
+    assert ok
 
 
-def test_all_android_only_xml_marked() -> bool:
+def test_all_android_only_xml_marked() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.keyword_platforms import ANDROID_ONLY_KEYWORD_IDS
 
@@ -96,10 +98,10 @@ def test_all_android_only_xml_marked() -> bool:
     ]
     ok = not missing
     print("Android-only XML 标记完整:", "OK" if ok else f"FAIL {missing}")
-    return ok
+    assert ok
 
 
-def test_map_ref_ios_missing_platform_slot() -> bool:
+def test_map_ref_ios_missing_platform_slot() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.case_platform_lint import lint_testcase
     from autopilot.model.mapfile import Locator, MapElement, MapFile
@@ -126,10 +128,10 @@ def test_map_ref_ios_missing_platform_slot() -> bool:
         and "仅有 Android" in issues[0].reason
     )
     print("map:: iOS 缺平台槽位 lint:", "OK" if ok else "FAIL", issues)
-    return ok
+    assert ok
 
 
-def test_map_ref_element_not_found() -> bool:
+def test_map_ref_element_not_found() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.case_platform_lint import lint_testcase
     from autopilot.model.mapfile import MapFile
@@ -148,10 +150,10 @@ def test_map_ref_element_not_found() -> bool:
     issues = lint_testcase(tc, cat, maps=[mf])
     ok = len(issues) == 1 and "元素未找到" in issues[0].reason
     print("map:: 元素不存在 lint:", "OK" if ok else "FAIL", issues)
-    return ok
+    assert ok
 
 
-def test_map_ref_ios_wda_backend_mismatch() -> bool:
+def test_map_ref_ios_wda_backend_mismatch() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.case_platform_lint import lint_testcase
     from autopilot.model.mapfile import Locator, MapElement, MapFile
@@ -181,10 +183,10 @@ def test_map_ref_ios_wda_backend_mismatch() -> bool:
         and "WDA-direct" in issues[0].reason
     )
     print("map:: ios_wda/ios_appium 后端槽位 lint:", "OK" if ok else "FAIL", issues)
-    return ok
+    assert ok
 
 
-def test_all_ios_only_xml_marked() -> bool:
+def test_all_ios_only_xml_marked() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.keyword_platforms import IOS_ONLY_KEYWORD_IDS
 
@@ -195,10 +197,10 @@ def test_all_ios_only_xml_marked() -> bool:
     ]
     ok = not missing
     print("iOS-only XML 标记完整:", "OK" if ok else f"FAIL {missing}")
-    return ok
+    assert ok
 
 
-def test_lint_android_case_with_ios_keyword() -> bool:
+def test_lint_android_case_with_ios_keyword() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.case_platform_lint import lint_testcase
     from autopilot.model.testcase import Shell, Step, TestCase
@@ -212,10 +214,10 @@ def test_lint_android_case_with_ios_keyword() -> bool:
     issues = lint_testcase(tc, cat)
     ok = len(issues) == 1 and issues[0].keyword_id == "ios_alert_handle"
     print("Android 用例 lint iOS-only:", "OK" if ok else "FAIL", issues)
-    return ok
+    assert ok
 
 
-def test_lint_http_case_with_mobile_keyword() -> bool:
+def test_lint_http_case_with_mobile_keyword() -> None:
     from autopilot.metadata import load_catalog
     from autopilot.metadata.case_platform_lint import lint_testcase
     from autopilot.model.testcase import Shell, Step, TestCase
@@ -230,25 +232,11 @@ def test_lint_http_case_with_mobile_keyword() -> bool:
     ok = any(i.keyword_id == "mobile_app_start" for i in issues)
     assert ok, issues
     print("HTTP 用例 lint 移动关键字:", "OK" if ok else "FAIL", issues)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_xml_platforms_attribute(),
-        test_lint_ios_case_with_android_keyword(),
-        test_lint_skips_when_no_platform(),
-        test_lint_ios_locator_resource_id(),
-        test_all_android_only_xml_marked(),
-        test_all_ios_only_xml_marked(),
-        test_lint_android_case_with_ios_keyword(),
-        test_lint_http_case_with_mobile_keyword(),
-        test_map_ref_ios_missing_platform_slot(),
-        test_map_ref_element_not_found(),
-        test_map_ref_ios_wda_backend_mismatch(),
-    ])
-    print("\n总结:", "OK" if ok else "FAIL")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

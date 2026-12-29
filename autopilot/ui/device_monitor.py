@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sys
+from collections import Counter
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -19,9 +20,11 @@ def parse_adb_states(text: str) -> list:
         line = line.strip()
         if not line or line.startswith("List of devices"):
             continue
-        parts = line.split("\t") if "\t" in line else line.split()
+        parts = line.split(None, 1)
         if len(parts) >= 2:
-            out.append((parts[0], parts[1]))
+            raw_state = parts[1].strip()
+            state = "no permissions" if raw_state.startswith("no permissions") else raw_state.split()[0]
+            out.append((parts[0], state))
     return out
 
 
@@ -39,12 +42,14 @@ def parse_pmd3_usbmux(stdout: str) -> list[str]:
 
 class DeviceMonitor(QThread):
     changed = pyqtSignal(list, list)   # (android 序列号列表, iOS UDID 列表)
+    androidDiagnosticChanged = pyqtSignal(str)
 
     def __init__(self, interval: float = 3.0, parent=None) -> None:
         super().__init__(parent)
         self.interval = interval
         self._stop = False
         self._last = None
+        self._android_hint = ""
 
     def run(self) -> None:
         while not self._stop:
@@ -68,17 +73,39 @@ class DeviceMonitor(QThread):
             from ..mobile import adb
             exe = adb.ensure_adb()
             if not exe:
+                self._set_android_hint("未找到 Android ADB。请恢复项目内 platform-tools，或将 adb 添加到 PATH")
                 return []
             states = parse_adb_states(adb.run_adb(["devices"]))
             self._diagnose_android(states, adb)        # offline/unauthorized → 提示 + 自动重连
             return [s for s, st in states if st == "device"]
         except Exception:
+            self._set_android_hint("ADB 设备检测失败。请运行 adb devices 检查连接。")
             return []
+
+    @property
+    def android_hint(self) -> str:
+        """最近一次 ADB 探测得到的操作提示。"""
+        return self._android_hint
+
+    def _set_android_hint(self, hint: str) -> None:
+        if self._android_hint != hint:
+            self._android_hint = hint
+            # noinspection PyUnresolvedReferences
+            self.androidDiagnosticChanged.emit(hint)
 
     def _diagnose_android(self, states: list, adb) -> None:
         """已插上但非 device 态(offline/unauthorized)的设备：别静默当「无」，给可操作提示；
         offline 多为 USB/驱动抖动 → 自动 `adb reconnect offline` 尝试恢复。仅在异常集变化时动作。"""
         problems = sorted((s, st) for s, st in states if st != "device")
+        counts = Counter(state for _, state in problems)
+        messages = {
+            "unauthorized": "设备未授权，请解锁手机并确认「允许 USB 调试」",
+            "no permissions": "设备缺少 USB 访问权限，请检查主机 udev 规则并重新连接",
+            "offline": "设备已离线，请重新连接 USB",
+        }
+        self._set_android_hint("\n".join(
+            f"{counts[state]} 台 Android {message}" for state, message in messages.items() if counts[state]
+        ))
         if problems == getattr(self, "_last_adb_problems", None):
             return                                     # 状态没变，不重复提示/重连（防刷屏）
         self._last_adb_problems = problems
@@ -86,19 +113,15 @@ class DeviceMonitor(QThread):
             return
         from ..runtime.log import get_logger
         log = get_logger("设备")
-        offline = [s for s, st in problems if st == "offline"]
-        unauth = [s for s, st in problems if st in ("unauthorized", "no permissions")]
-        if offline:
-            log.warning("检测到 Android 设备掉线(offline)：%s —— 正在尝试 adb reconnect 自动恢复，"
-                        "若无效请重插 USB", offline)
+        if counts["offline"]:
+            log.warning("%d 台 Android 设备已离线，正在尝试自动重连。若无效请重插 USB。", counts["offline"])
             # noinspection PyBroadException
             try:
                 adb.run_adb(["reconnect", "offline"])
             except Exception:
                 pass
-        if unauth:
-            log.warning("检测到 Android 设备未授权(unauthorized)：%s —— 请在手机上确认"
-                        "「允许 USB 调试」弹窗（可勾选始终允许）", unauth)
+        if counts["unauthorized"]:
+            log.warning("%d 台 Android 设备未授权，请在手机上确认「允许 USB 调试」。", counts["unauthorized"])
 
     @staticmethod
     def list_ios() -> list[str]:

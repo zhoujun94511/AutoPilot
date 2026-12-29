@@ -12,8 +12,9 @@ import os
 from typing import Any
 
 from .contract import AuthoringError
-from .llm_client import ChatFn, complete_json, llm_mode
+from .llm_client import ChatFn, complete_json, llm_mode, local_api_key
 from .nl_parse import NlHints, parse_nl_hints
+from .secrets import extract_secrets, restore_secrets
 
 #: 结构化抽取专用：NL 过长则截断，避免 bootstrap 单独打爆 token
 MAX_NL_EXTRACT_CHARS = 4000
@@ -144,18 +145,19 @@ def extract_nl_hints_via_llm(
     *,
     chat: ChatFn | None = None,
 ) -> NlHints:
-    """一次廉价结构化抽取；失败抛 AuthoringError，由调用方降级。"""
+    """一次廉价结构化抽取；发送前先遮罩敏感凭据，失败抛 AuthoringError 由调用方降级。"""
     text = (natural_language or "").strip()
     if not text:
         return NlHints()
     if len(text) > MAX_NL_EXTRACT_CHARS:
         text = text[:MAX_NL_EXTRACT_CHARS] + "…"
+    masked_text, secret_map = extract_secrets(text)
 
     prompt = f"""从用户的 UI 自动化需求中，只抽取**启动前置槽位**。
 不要规划点击/滑动/进入某页等操作步骤（那是后续 Agent 的事）。
 
 用户需求：
-{text}
+{masked_text}
 
 严格输出 JSON（不要 Markdown）：
 {{
@@ -178,27 +180,32 @@ def extract_nl_hints_via_llm(
 - 不确定的字段留空字符串或空数组，禁止编造包名
 """
     data = complete_json(prompt, chat=chat, purpose="planning")
-    return _hints_from_llm_dict(data)
+    return _hints_from_llm_dict(data, secret_map=secret_map)
 
 
-def _hints_from_llm_dict(data: dict[str, Any]) -> NlHints:
+def _hints_from_llm_dict(
+    data: dict[str, Any],
+    *,
+    secret_map: dict[str, str] | None = None,
+) -> NlHints:
     if not isinstance(data, dict):
         raise AuthoringError("NL 抽取返回非对象")
+    smap = secret_map or {}
     plat = str(data.get("platform") or "").strip().lower()
     if plat not in ("", "ios", "android", "web", "http"):
         plat = ""
     app_name = str(data.get("app_name") or "").strip()
     package_name = str(data.get("package_name") or "").strip()
-    start_url = str(data.get("start_url") or "").strip()
+    start_url = restore_secrets(str(data.get("start_url") or "").strip(), smap)
     raw_inputs = data.get("input_texts")
     texts: list[str] = []
     if isinstance(raw_inputs, list):
         for item in raw_inputs:
-            val = str(item or "").strip()
+            val = restore_secrets(str(item or "").strip(), smap)
             if val and val not in texts:
                 texts.append(val)
     # 兼容模型偶发返回单字符串
-    single = str(data.get("input_text") or "").strip()
+    single = restore_secrets(str(data.get("input_text") or "").strip(), smap)
     if single and single not in texts:
         texts.insert(0, single)
     if start_url and not plat:
@@ -226,8 +233,6 @@ def _nl_llm_enabled() -> bool:
             from ..runtime import settings
 
             return bool(settings.mc_is_logged_in())
-        from ..intent.config import vision_api_key
-
-        return bool(vision_api_key())
+        return bool(local_api_key())
     except (ImportError, OSError, AttributeError, TypeError, RuntimeError, ValueError):
         return False

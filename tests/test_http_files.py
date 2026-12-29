@@ -3,13 +3,17 @@
 坐实 http_get_download / http_post_Multipart 为真实现（httpx），非降级。
 """
 
-import os
-import sys
-import tempfile
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import pytest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import json
+import sys
+import threading
+from email import policy
+from email.parser import BytesParser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # noinspection PyBroadException
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -37,64 +41,65 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
+        header = f"Content-Type: {self.headers.get('Content-Type', '')}\r\n\r\n".encode("ascii")
+        message = BytesParser(policy=policy.default).parsebytes(header + body)
+        if message.get_content_type() != "multipart/form-data":
+            self.send_error(415)
+            return
+        receipt = [
+            {
+                "name": part.get_param("name", header="content-disposition"),
+                "filename": part.get_filename(),
+                "content_hex": part.get_payload(decode=True).hex(),
+            }
+            for part in message.iter_parts()
+        ]
         self.send_response(200)
+        self.send_header("Content-Type", "application/json")
         self.end_headers()
-        # 回写收到的字节数，便于断言 multipart 确实带上了文件内容
-        self.wfile.write(f"got {len(body)} bytes".encode())
+        self.wfile.write(json.dumps(receipt).encode())
 
 
-def _serve():
-    # noinspection PyTypeChecker
-    srv = HTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, srv.server_address[1]
+@pytest.fixture
+def server_url():
+    with HTTPServer(("127.0.0.1", 0), _Handler) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            worker.join()
 
 
-def test_download() -> bool:
-    srv, port = _serve()
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            ctx = ExecutionContext()
-            ret = REGISTRY["http_get_download"].func(
-                ctx, url=f"http://127.0.0.1:{port}/myfile.bin",
-                file_selector="本地", file_path=tmp,
-                resp_code="code", download_file_path="saved")
-            saved = ret.get("saved", "")
-            ok = (ret.get("code") == 200 and os.path.exists(saved)
-                  and open(saved, "rb").read() == _PAYLOAD)
-    finally:
-        srv.shutdown()
-    print("HTTP下载:", "✅" if ok else "❌")
-    return ok
+def test_download(server_url, tmp_path) -> None:
+    result = REGISTRY["http_get_download"].func(
+        ExecutionContext(), url=f"{server_url}/myfile.bin",
+        file_selector="本地", file_path=str(tmp_path),
+        resp_code="code", download_file_path="saved",
+    )
+    assert result["code"] == 200
+    saved = Path(result["saved"])
+    assert saved == tmp_path / "myfile.bin"
+    assert saved.read_bytes() == _PAYLOAD
 
 
-def test_multipart_upload() -> bool:
-    srv, port = _serve()
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            fp = os.path.join(tmp, "up.txt")
-            with open(fp, "wb") as f:
-                f.write(_PAYLOAD)
-            ctx = ExecutionContext()
-            # filePath 相对 project_path；用 ctx.project_path 指向临时目录
-            ctx.project_path = tmp
-            ret = REGISTRY["http_post_Multipart"].func(
-                ctx, url=f"http://127.0.0.1:{port}/upload",
-                filePath="up.txt", fileKey="file",
-                resp_code="code", resp_body="body")
-            body = str(ret.get("body", ""))
-            # multipart 体积应大于纯文件（含分隔与头），且请求成功
-            ok = ret.get("code") == 200 and "bytes" in body and len(_PAYLOAD) > 0
-    finally:
-        srv.shutdown()
-    print("HTTP文件上传(Multipart):", "✅" if ok else "❌", body if not ok else "")
-    return ok
+def test_multipart_upload(server_url, tmp_path) -> None:
+    (tmp_path / "up.txt").write_bytes(_PAYLOAD)
+    ctx = ExecutionContext()
+    ctx.project_path = str(tmp_path)
+    result = REGISTRY["http_post_Multipart"].func(
+        ctx, url=f"{server_url}/upload",
+        filePath="up.txt", fileKey="file", resp_code="code", resp_body="body",
+    )
+    assert result["code"] == 200
+    assert json.loads(result["body"]) == [
+        {"name": "file", "filename": "up.txt", "content_hex": _PAYLOAD.hex()}
+    ]
 
 
 def main() -> int:
-    ok = all([test_download(), test_multipart_upload()])
-    print("\n总结:", "✅ HTTP 文件上传/下载全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

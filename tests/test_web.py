@@ -4,6 +4,8 @@
 真实浏览器作为额外可选验证（见文末注释）。
 """
 
+import pytest
+
 import os
 import sys
 
@@ -73,17 +75,17 @@ class FakeDriver:
     def quit(self): self.quit_called = True
 
 
-def test_locator_mapping() -> bool:
+def test_locator_mapping() -> None:
     _by, val = locator_to_by(Locator("ID", "user"))
     _by2, val2 = locator_to_by(Locator("XPATH", "//a"))
     _by3, val3 = locator_to_by(Locator("AND", tag="input",
                                        properties=[{"name": "type", "value": "text"}]))
     ok = (val == "user") and (val2 == "//a") and ("input" in val3 and "@type='text'" in val3)
     print("locator→By 映射:", "✅" if ok else "❌", f"(AND→{val3})")
-    return ok
+    assert ok
 
 
-def test_web_flow() -> bool:
+def test_web_flow() -> None:
     ctx = ExecutionContext()
     fake = FakeDriver()
     get_manager(ctx).driver_factory = lambda _bt, _ua="": fake  # 注入假驱动
@@ -135,10 +137,10 @@ def test_web_flow() -> bool:
         if not v:
             print("   ❌", k)
     print("Web 流程(FakeDriver):", "✅" if allok else "❌")
-    return allok
+    assert allok
 
 
-def test_check_pic_existed() -> bool:
+def test_check_pic_existed() -> None:
     """图片加载校验：JS 返回失败图 src → 拼进 errorURL(去重保序)；全成功 → 空串。"""
     import types
     from autopilot.keywords.registry import REGISTRY
@@ -161,13 +163,11 @@ def test_check_pic_existed() -> bool:
     ok = (r1 == {"errorURL": "http://x/a.png;http://x/b.png"}
           and r2 == {"errorURL": ""})
     print("check_pic_existed(失败图去重/全成功空串):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_locator_mapping(), test_web_flow(), test_check_pic_existed()])
-    print("\n总结:", "✅ 全部通过" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

@@ -1,29 +1,92 @@
 """IDE 本机镜像用的 iOS 27+ CoreDevice HEVC 画面（主机不转码）。
 
 只供 AutoPilot Inspector。设备通过 ``startmediastream`` 推 RTP/HEVC，
-本模块开独立 Userspace RSD、解 RTP、产出访问单元，再由 PyAV 解码。
-iOS 27.0 以下会返回 code 9021，调用方应留在 WDA MJPEG。不替换 macOS AVFoundation。
+支持复用共享 :class:`CoreDeviceSession` 单一隧道（同时激活 ``UniversalHID`` 免 WDA 触控），
+也支持独立开 ``UserspaceRsdTunnel``、解 RTP、产出访问单元，再由 PyAV 解码。
+iOS 27.0 以下会返回 code 9021，调用方自动留在 WDA MJPEG。不替换 macOS AVFoundation。
 
 本文件不属于双仓同构执行核，不进入 ``ap/``。Platform 远控有自己的 Runner 实现。
-
 环境变量 ``IOS_HEVC=0`` 关闭这条路径（测相机等需要独占媒体会话的场景）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import logging
 import os
 import struct
 import threading
+import time
+import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from queue import Empty, Full, Queue
 from typing import Any, Optional, cast
 
+_log = logging.getLogger(__name__)
+
 _HEVC_MIN = (27, 0, 0)
 _READY_TIMEOUT = 25.0
 _QUEUE_MAX = 45
+_SILENCE_TIMEOUT = 10.0
+_STALL_TIMEOUT = 3.0
+_PLI_RETRY_INTERVAL = 0.2
+_RECV_POLL_TIMEOUT = 0.25
+_SWITCH_AFTER = 30
+_INITIAL_SSRC_NEED = 2
+_MAX_HELD_SSRCS = 8
+
+
+def extend_seq(highest: int, seq: int) -> int:
+    """RFC 3550 32 位扩展序列号（处理 16 位 RTP seq 65535 回绕与跨周期乱序晚到包）。"""
+    seq16 = seq & 0xFFFF
+    if highest == 0:
+        return seq16
+    cycles = (highest >> 16) & 0xFFFF
+    last = highest & 0xFFFF
+    if seq16 < last and (last - seq16) > 0x8000:
+        cycles = (cycles + 1) & 0xFFFF
+    elif seq16 > last and (seq16 - last) > 0x8000:
+        if cycles == 0:
+            return highest
+        cycles -= 1
+    ext = (cycles << 16) | seq16
+    if ext > highest and ((ext - highest) & 0xFFFFFFFF) < 0x80000000:
+        return ext
+    return highest
+
+
+class SsrcPicker:
+    """锁定主视频 RTP SSRC 并忽略 iOS/iPadOS 27 周期性冒出的孤立随机 SSRC 杂包。"""
+
+    def __init__(
+        self,
+        initial_need: int = _INITIAL_SSRC_NEED,
+        switch_after: int = _SWITCH_AFTER,
+    ) -> None:
+        self.main: int | None = None
+        self._initial_need = initial_need
+        self._switch_after = switch_after
+        self._held: dict[int, list[tuple[int, bytes, bool]]] = {}
+
+    def push(
+        self, ssrc: int, packet: tuple[int, bytes, bool]
+    ) -> tuple[bool, list[tuple[int, bytes, bool]]] | None:
+        if self.main == ssrc:
+            return False, [packet]
+        need = self._switch_after if self.main is not None else self._initial_need
+        bucket = self._held.setdefault(ssrc, [])
+        bucket.append(packet)
+        if len(bucket) >= need:
+            accepted = self._held.pop(ssrc)
+            self._held.clear()
+            self.main = ssrc
+            return True, accepted
+        if len(self._held) > _MAX_HELD_SSRCS:
+            self._held = {k: v for k, v in self._held.items() if len(v) > 1}
+        return None
 
 
 def parse_ios_version(text: str) -> tuple[int, int, int]:
@@ -68,10 +131,7 @@ def hevc_api_available() -> bool:
 
 
 def frame_access_unit(nals: list[bytes], *, key: bool, reset: bool = False) -> bytes:
-    """WebCodecs 访问单元：``[uint32 BE length][uint8 type][4 字节长度前缀 NAL]``。
-
-    type 0 = key，1 = delta，2 = 必须重置解码器的 key。
-    """
+    """WebCodecs 访问单元：``[uint32 BE length][uint8 type][4 字节长度前缀 NAL]``。"""
     au = b"".join(len(nal).to_bytes(4, "big") + nal for nal in nals)
     if key and reset:
         type_byte = 2
@@ -148,7 +208,8 @@ def build_rtcp_rr(local_ssrc: int, remote_ssrc: int, highest_seq: int) -> bytes:
 
 def _schedule(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) -> None:
     schedule = cast(Callable[[Callable[[], None]], object], loop.call_soon_threadsafe)
-    _ = schedule(callback)
+    with suppress(RuntimeError):
+        _ = schedule(callback)
 
 
 async def await_until_stopped(work: Awaitable[Any], stopped: asyncio.Event) -> Any:
@@ -172,13 +233,15 @@ async def await_until_stopped(work: Awaitable[Any], stopped: asyncio.Event) -> A
 class IosHevcStream:
     """一条设备的 HEVC 读流。``start`` 等到首个带 hvcC 的关键帧，或 25 秒失败。"""
 
-    def __init__(self, udid: str):
+    def __init__(self, udid: str, *, session: Any = None) -> None:
         self.udid = udid
+        self._shared_session = session
         self._queue: Queue[HevcAccessUnit] = Queue(maxsize=_QUEUE_MAX)
         self._stop = threading.Event()
         self._cancel = threading.Event()
         self._ready = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._shared_future: concurrent.futures.Future[Any] | None = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._async_stop: Optional[asyncio.Event] = None
         self._tunnel: object | None = None
@@ -193,11 +256,14 @@ class IosHevcStream:
         self._pps: Optional[bytes] = None
         self._want_key = False
         self._highest_seq = 0
+        self._main_ssrc: int | None = None
 
     def start(self) -> None:
         if self._cancel.is_set():
             raise RuntimeError("HEVC 已取消")
         if self._thread and self._thread.is_alive():
+            return
+        if self._shared_future is not None and not self._shared_future.done():
             return
         if not hevc_api_available():
             raise RuntimeError("pymobiledevice3 没有 CoreDevice HEVC API（需要 >= 11.17.0）")
@@ -209,10 +275,20 @@ class IosHevcStream:
         self._error = None
         self._healthy = False
         self._async_stop = None
-        self._thread = threading.Thread(
-            target=self._thread_main, name=f"hevc-{self.udid[:8]}", daemon=True
-        )
-        self._thread.start()
+        shared = self._shared_session
+        if (
+            shared is not None
+            and getattr(shared, "alive", False)
+            and getattr(shared, "loop", None) is not None
+        ):
+            self._shared_future = asyncio.run_coroutine_threadsafe(
+                self._run_guarded(), shared.loop
+            )
+        else:
+            self._thread = threading.Thread(
+                target=self._thread_main, name=f"hevc-{self.udid[:8]}", daemon=True
+            )
+            self._thread.start()
         if not self._ready.wait(_READY_TIMEOUT):
             self.stop()
             raise RuntimeError("HEVC 在时限内没有关键帧")
@@ -225,7 +301,7 @@ class IosHevcStream:
             raise RuntimeError(f"HEVC 开流失败: {err}") from err
 
     def _release_blockers(self) -> None:
-        """从 stop 线程关掉已拿到的隧道套接字和媒体口，唤醒库里不看取消的阻塞读。"""
+        """从 stop 线程关掉自有隧道套接字和媒体口，唤醒库里不看取消的阻塞读。"""
         tunnel = self._tunnel
         tun = getattr(tunnel, "tun", None) if tunnel is not None else None
         for sock in (
@@ -247,6 +323,17 @@ class IosHevcStream:
             return
         closer = getattr(transport, "close", None)
         if not callable(closer):
+            return
+        loop = self._loop
+        if self._shared_session is not None and loop is not None and loop.is_running():
+            def _close_on_loop() -> None:
+                with suppress(Exception):
+                    closer()
+
+            try:
+                _schedule(loop, _close_on_loop)
+            except RuntimeError:
+                pass
             return
         # noinspection PyBroadException
         try:
@@ -271,6 +358,12 @@ class IosHevcStream:
                 _schedule(loop, _poke)
             except RuntimeError:
                 pass
+        fut = self._shared_future
+        if fut is not None:
+            with suppress(Exception):
+                fut.result(timeout=5.0)
+            if fut.done():
+                self._shared_future = None
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5)
@@ -279,7 +372,10 @@ class IosHevcStream:
 
     def thread_alive(self) -> bool:
         thread = self._thread
-        return thread is not None and thread.is_alive()
+        if thread is not None and thread.is_alive():
+            return True
+        fut = self._shared_future
+        return fut is not None and not fut.done()
 
     def read(self, timeout: float = 0.5) -> Optional[HevcAccessUnit]:
         if self._stop.is_set() and self._queue.empty():
@@ -290,14 +386,13 @@ class IosHevcStream:
             return None
 
     def health(self) -> bool:
-        alive = self._thread is not None and self._thread.is_alive()
-        return bool(self._healthy and alive and not self._stop.is_set())
+        return bool(self._healthy and self.thread_alive() and not self._stop.is_set())
 
     def request_keyframe(self) -> None:
+        self._want_key = True
         loop = self._loop
         ev = self._key_event
         if loop is None or ev is None or not loop.is_running():
-            self._want_key = True
             return
 
         def _ask() -> None:
@@ -309,6 +404,15 @@ class IosHevcStream:
         self._error = exc
         self._healthy = False
         self._ready.set()
+
+    async def _run_guarded(self) -> None:
+        try:
+            await self._run()
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc)
+        finally:
+            self._healthy = False
+            self._ready.set()
 
     def _thread_main(self) -> None:
         try:
@@ -337,6 +441,21 @@ class IosHevcStream:
         if self._stop.is_set():
             self._async_stop.set()
         watcher = asyncio.create_task(self._watch_stop())
+        shared = self._shared_session
+        if shared is not None and getattr(shared, "alive", False):
+            try:
+                if self._stop.is_set():
+                    return
+                await await_until_stopped(
+                    self._stream(shared.rsd, DisplayService, open_media_receiver),
+                    self._async_stop,
+                )
+            finally:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
+            return
+
         tunnel = None
         try:
             if self._stop.is_set():
@@ -358,26 +477,39 @@ class IosHevcStream:
                 with suppress(Exception):
                     await tunnel.aclose()
 
-    async def _stream(self, rsd, display_cls, open_media_receiver) -> None:
+    async def _stream(self, rsd: Any, display_cls: Any, open_media_receiver: Any) -> None:
         sender_ip = rsd.service.address[0]
+        client_session_id = uuid.uuid4()
+        shared = self._shared_session
         async with display_cls(rsd) as service:
             transport, receiver_ip = open_media_receiver(
                 service, (8 * 1024 * 1024, 4 * 1024 * 1024)
             )
             self._media_transport = transport
             try:
-                answer = await service.start_video_stream(
-                    receiver_ip=receiver_ip,
-                    receiver_port=transport.port,
-                    sender_ip=sender_ip,
-                    display_id=1,
-                )
+                try:
+                    answer = await service.start_video_stream(
+                        receiver_ip=receiver_ip,
+                        receiver_port=transport.port,
+                        sender_ip=sender_ip,
+                        display_id=1,
+                        client_session_id=client_session_id,
+                    )
+                except TypeError:
+                    answer = await service.start_video_stream(
+                        receiver_ip=receiver_ip,
+                        receiver_port=transport.port,
+                        sender_ip=sender_ip,
+                        display_id=1,
+                    )
                 cfg = (answer.get("connection") or {}).get("streamConfig") or {}
                 source_port = int(cfg.get("SourcePort") or 0)
                 local_ssrc = int(cfg.get("RemoteSSRC") or 0)
                 remote_ssrc = int(cfg.get("LocalSSRC") or 0)
                 rtcp_dest = (sender_ip, source_port) if source_port else None
                 self._healthy = True
+                if shared is not None and hasattr(shared, "set_media_stream_active"):
+                    shared.set_media_stream_active(True)
                 rtcp_task = None
                 if rtcp_dest and local_ssrc and remote_ssrc:
                     rtcp_task = asyncio.create_task(
@@ -391,12 +523,14 @@ class IosHevcStream:
                         with suppress(asyncio.CancelledError):
                             await rtcp_task
             finally:
+                if shared is not None and hasattr(shared, "set_media_stream_active"):
+                    shared.set_media_stream_active(False)
                 with suppress(Exception):
                     await display_cls.stop_all_streams(rsd)
                 with suppress(Exception):
                     transport.close()
 
-    async def _rtcp_loop(self, transport, dest, local_ssrc: int, remote_ssrc: int) -> None:
+    async def _rtcp_loop(self, transport: Any, dest: tuple[str, int], local_ssrc: int, remote_ssrc: int) -> None:
         while not self._stop.is_set():
             await asyncio.sleep(1.0)
             if self._stop.is_set():
@@ -404,10 +538,17 @@ class IosHevcStream:
             seq = self._highest_seq
             if not seq:
                 continue
+            target_ssrc = self._main_ssrc or remote_ssrc
             with suppress(Exception):
-                await transport.sendto(build_rtcp_rr(local_ssrc, remote_ssrc, seq), *dest)
+                await transport.sendto(build_rtcp_rr(local_ssrc, target_ssrc, seq), *dest)
 
-    async def _recv_loop(self, transport, rtcp_dest, local_ssrc: int, remote_ssrc: int) -> None:
+    async def _recv_loop(
+        self,
+        transport: Any,
+        rtcp_dest: tuple[str, int] | None,
+        local_ssrc: int,
+        remote_ssrc: int,
+    ) -> None:
         from pymobiledevice3.remote.core_device.screen_stream import (
             depacketize_hevc,
             hevc_codec_string_from_sps,
@@ -418,28 +559,55 @@ class IosHevcStream:
         current: list[bytes] = []
         au_key = False
         au_corrupt = False
+        au_started_at: Optional[float] = None
         reset_next_key = False
         last_seq: Optional[int] = None
+        picker = SsrcPicker()
+        self._highest_seq = 0
+        self._main_ssrc = None
+        now = time.monotonic()
+        last_rtp_at = now
+        last_pli_at = 0.0
+        silence_probed = False
+
         while not self._stop.is_set():
-            if self._want_key or (self._key_event is not None and self._key_event.is_set()):
-                self._want_key = False
-                if self._key_event is not None:
-                    self._key_event.clear()
+            if self._key_event is not None and self._key_event.is_set():
+                self._key_event.clear()
+                self._want_key = True
                 reset_next_key = True
-                await self._send_pli(transport, rtcp_dest, local_ssrc, remote_ssrc)
+
+            now = time.monotonic()
+            if self._want_key and (now - last_pli_at) >= _PLI_RETRY_INTERVAL:
+                last_pli_at = now
+                target_ssrc = self._main_ssrc or remote_ssrc
+                await self._send_pli(transport, rtcp_dest, local_ssrc, target_ssrc)
+
             try:
-                data = await asyncio.wait_for(transport.recv(), timeout=0.5)
+                data = await asyncio.wait_for(transport.recv(), timeout=_RECV_POLL_TIMEOUT)
             except asyncio.TimeoutError:
+                silent_for = time.monotonic() - last_rtp_at
+                if silent_for > _SILENCE_TIMEOUT and not silence_probed:
+                    silence_probed = True
+                    self._want_key = True
+                    target_ssrc = self._main_ssrc or remote_ssrc
+                    await self._send_pli(transport, rtcp_dest, local_ssrc, target_ssrc)
+                elif silent_for > (_SILENCE_TIMEOUT * 1.8):
+                    self._fail(TimeoutError("iOS CoreDevice HEVC RTP 流静默超时，回退至 MJPEG"))
+                    return
                 continue
             except Exception as exc:  # noqa: BLE001
                 self._fail(exc)
                 return
+
             if len(data) < 12:
                 continue
             pt = data[1] & 0x7F
             if 64 <= pt <= 95:
                 continue
-            marker = (data[1] >> 7) & 1
+            now = time.monotonic()
+            last_rtp_at = now
+            silence_probed = False
+            marker = bool((data[1] >> 7) & 1)
             cc = data[0] & 0x0F
             header_len = 12 + cc * 4
             if data[0] & 0x10 and header_len + 4 <= len(data):
@@ -447,72 +615,127 @@ class IosHevcStream:
                 header_len += 4 + ext_len * 4
             if header_len > len(data):
                 continue
-            payload = data[header_len:]
+
             seq = int.from_bytes(data[2:4], "big")
-            self._highest_seq = seq
-            if last_seq is not None and seq != ((last_seq + 1) & 0xFFFF):
-                forward = ((seq - last_seq) & 0xFFFF) < 0x8000
-                if forward:
-                    fu.clear()
-                    au_corrupt = True
-                    reset_next_key = True
-                    await self._send_pli(transport, rtcp_dest, local_ssrc, remote_ssrc)
-            if last_seq is None or ((seq - last_seq) & 0xFFFF) < 0x8000:
-                last_seq = seq
-            nals: list[bytes] = []
-            depacketize_hevc(payload, fu, nals)
-            for nal in nals:
-                if not nal:
-                    continue
-                nt = (nal[0] >> 1) & 0x3F
-                if nt == 32:
-                    self._vps = nal
-                elif nt == 33:
-                    self._sps = nal
-                    if self._codec_string is None:
-                        with suppress(Exception):
-                            self._codec_string = hevc_codec_string_from_sps(nal)
-                elif nt == 34:
-                    self._pps = nal
-                if nt in (19, 20, 21):
-                    au_key = True
-                current.append(nal)
-            if not marker:
+            ssrc = int.from_bytes(data[8:12], "big")
+            payload = data[header_len:]
+            picked = picker.push(ssrc, (seq, payload, marker))
+            if picked is None:
                 continue
-            if au_corrupt or not current:
+            fresh, batch = picked
+            if fresh:
+                _log.info("hevc %s locked onto RTP SSRC %08x", self.udid[:8], ssrc)
+                self._main_ssrc = ssrc
+                self._highest_seq = 0
+                fu.clear()
                 current = []
                 au_key = False
                 au_corrupt = False
-                continue
+                au_started_at = None
+                last_seq = None
+
+            for pkt_seq, pkt_payload, pkt_marker in batch:
+                self._highest_seq = extend_seq(self._highest_seq, pkt_seq)
+                if last_seq is not None and pkt_seq != ((last_seq + 1) & 0xFFFF):
+                    forward = ((pkt_seq - last_seq) & 0xFFFF) < 0x8000
+                    if forward:
+                        fu.clear()
+                        au_corrupt = True
+                        reset_next_key = True
+                        self._want_key = True
+                        if (now - last_pli_at) >= _PLI_RETRY_INTERVAL:
+                            last_pli_at = now
+                            target_ssrc = self._main_ssrc or remote_ssrc
+                            await self._send_pli(
+                                transport, rtcp_dest, local_ssrc, target_ssrc
+                            )
+                if last_seq is None or ((pkt_seq - last_seq) & 0xFFFF) < 0x8000:
+                    last_seq = pkt_seq
+                nals: list[bytes] = []
+                depacketize_hevc(pkt_payload, fu, nals)
+                for nal in nals:
+                    if not nal:
+                        continue
+                    nt = (nal[0] >> 1) & 0x3F
+                    if nt == 32:
+                        if nal != self._vps:
+                            if self._vps is not None:
+                                reset_next_key = True
+                            self._vps = nal
+                            self._description = None
+                    elif nt == 33:
+                        sps_changed = nal != self._sps
+                        if sps_changed:
+                            if self._sps is not None:
+                                reset_next_key = True
+                            self._sps = nal
+                            self._description = None
+                        if sps_changed or self._codec_string is None:
+                            with suppress(Exception):
+                                self._codec_string = hevc_codec_string_from_sps(nal)
+                    elif nt == 34:
+                        if nal != self._pps:
+                            if self._pps is not None:
+                                reset_next_key = True
+                            self._pps = nal
+                            self._description = None
+                    if nt in (19, 20, 21):
+                        au_key = True
+                    current.append(nal)
+                if not pkt_marker:
+                    if au_started_at is None and (current or fu):
+                        au_started_at = now
+                    continue
+                au_started_at = None
+                if au_corrupt or not current:
+                    current = []
+                    au_key = False
+                    au_corrupt = False
+                    continue
+                if (
+                    self._vps
+                    and self._sps
+                    and self._pps
+                    and self._description is None
+                    and self._codec_string
+                ):
+                    with suppress(Exception):
+                        self._description = hevc_decoder_configuration_record(
+                            self._vps, self._sps, self._pps
+                        )
+                reset = bool(au_key and reset_next_key)
+                if au_key:
+                    self._want_key = False
+                    if reset:
+                        reset_next_key = False
+                unit = HevcAccessUnit(
+                    keyframe=au_key,
+                    reset=reset,
+                    nals=current,
+                    codec_string=self._codec_string,
+                    description=self._description,
+                    vps=self._vps,
+                    sps=self._sps,
+                    pps=self._pps,
+                )
+                current = []
+                au_key = False
+                self._enqueue(unit)
+                if unit.keyframe and unit.description and unit.codec_string:
+                    self._ready.set()
+
             if (
-                self._vps
-                and self._sps
-                and self._pps
-                and self._description is None
-                and self._codec_string
+                au_started_at is not None
+                and (current or fu)
+                and (now - au_started_at) >= _STALL_TIMEOUT
             ):
-                with suppress(Exception):
-                    self._description = hevc_decoder_configuration_record(
-                        self._vps, self._sps, self._pps
-                    )
-            reset = bool(au_key and reset_next_key)
-            if au_key and reset:
-                reset_next_key = False
-            unit = HevcAccessUnit(
-                keyframe=au_key,
-                reset=reset,
-                nals=current,
-                codec_string=self._codec_string,
-                description=self._description,
-                vps=self._vps,
-                sps=self._sps,
-                pps=self._pps,
-            )
-            current = []
-            au_key = False
-            self._enqueue(unit)
-            if unit.keyframe and unit.description and unit.codec_string:
-                self._ready.set()
+                au_started_at = None
+                fu.clear()
+                current = []
+                au_key = False
+                au_corrupt = True
+                reset_next_key = True
+                self._want_key = True
 
     def _arm_resync(self) -> None:
         self._want_key = True
@@ -533,7 +756,12 @@ class IosHevcStream:
             self._arm_resync()
 
     @staticmethod
-    async def _send_pli(transport, dest, local_ssrc: int, remote_ssrc: int) -> None:
+    async def _send_pli(
+        transport: Any,
+        dest: tuple[str, int] | None,
+        local_ssrc: int,
+        remote_ssrc: int,
+    ) -> None:
         if not dest or not local_ssrc or not remote_ssrc:
             return
         with suppress(Exception):

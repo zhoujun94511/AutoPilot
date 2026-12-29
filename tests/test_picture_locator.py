@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -24,7 +26,7 @@ from autopilot.keywords.mobile.picture_locator import (
 )
 
 
-def test_picture_whitelist_and_threshold() -> bool:
+def test_picture_whitelist_and_threshold() -> None:
     ok_ids = all(supports_picture_locator(k) for k in (
         "mobile_element_click", "mobile_verify_element_existed", "elementClick"))
     ok_deny = not supports_picture_locator("mobile_element_text_input")
@@ -39,10 +41,10 @@ def test_picture_whitelist_and_threshold() -> bool:
     ok_hint = "不支持图像定位" in picture_fill_hint("mobile_element_text_input")
     ok = ok_ids and ok_deny and ok_set and ok_th and ok_pic and ok_hint
     print("picture 白名单/精度/提示:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_picture_locator_for_path() -> bool:
+def test_picture_locator_for_path() -> None:
     with tempfile.TemporaryDirectory() as proj:
         os.makedirs(os.path.join(proj, "images"), exist_ok=True)
         inside = os.path.join(proj, "images", "btn.png")
@@ -60,10 +62,10 @@ def test_picture_locator_for_path() -> bool:
             pass
     ok = ok_rel and ok_abs
     print("picture 路径编码(相对/绝对):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_resolve_image_relative_via_project_path() -> bool:
+def test_resolve_image_relative_via_project_path() -> None:
     """相对 picture 路径须相对 __project_path__ 解析（GUI/CLI 注入）。"""
     from autopilot.keywords.context import ExecutionContext
     from autopilot.keywords.mobile.driver import _resolve_image
@@ -82,10 +84,10 @@ def test_resolve_image_relative_via_project_path() -> bool:
     ok = ok_posix and ok_bs
     print("picture 相对路径解析:", "✅" if ok else "❌",
           "posix=", ok_posix, "backslash=", ok_bs)
-    return ok
+    assert ok
 
 
-def test_paths_cross_platform() -> bool:
+def test_paths_cross_platform() -> None:
     from autopilot.runtime.paths import join_project, to_native, to_posix
 
     ok_posix = to_posix(r"images\a\b.png") == "images/a/b.png"
@@ -105,60 +107,46 @@ def test_paths_cross_platform() -> bool:
     ok = ok_posix and ok_join and ok_enc and ok_abs and bool(to_native("x/y"))
     print("跨平台 paths 工具:", "✅" if ok else "❌",
           "posix=", ok_posix, "join=", ok_join, "enc=", ok_enc)
-    return ok
+    assert ok
 
 
-def test_param_form_picture_button() -> bool:
+def test_param_form_picture_button() -> None:
     """白名单关键字 locator 行带「选择图片…」；非白名单没有。"""
-    try:
-        import os
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PyQt6.QtWidgets import QApplication, QPushButton
-        from autopilot.ui.widgets.param_form import ParamForm
-        from autopilot.model.testcase import Step, ParamValue
-        from autopilot.metadata import KeywordMeta, ParamMeta
-        app = QApplication.instance() or QApplication([])
-        form = ParamForm()
-        with tempfile.TemporaryDirectory() as proj:
-            form.set_project_dir(proj)
-            meta_click = KeywordMeta(
-                keyword_id="mobile_element_click", name="点击", category="Mobile",
-                params=[ParamMeta(param_id="locator", name="定位符", required=True)])
-            step = Step("mobile_element_click", params=[ParamValue("locator", "")])
-            form.show_step(step, meta_click)
-            row = form._param_rows.get("locator")
-            texts = [b.text() for b in row.findChildren(QPushButton)] if row else []
-            has_pic = "选择图片…" in texts
-            meta_input = KeywordMeta(
-                keyword_id="mobile_element_text_input", name="输入", category="Mobile",
-                params=[ParamMeta(param_id="locator", name="定位符", required=True)])
-            step2 = Step("mobile_element_text_input", params=[ParamValue("locator", "")])
-            form.show_step(step2, meta_input)
-            app.processEvents()
-            row2 = form._param_rows.get("locator")
-            texts2 = [b.text() for b in row2.findChildren(QPushButton)] if row2 else []
-            no_pic = "选择图片…" not in texts2
-            ok = has_pic and no_pic
-        _ = app
-    except Exception as e:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        print("参数表单选图按钮: ⏭ 跳过(", e, ")")
-        return True
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication, QPushButton
+    from autopilot.ui.widgets.param_form import ParamForm
+    from autopilot.model.testcase import Step, ParamValue
+    from autopilot.metadata import KeywordMeta, ParamMeta
+    app = QApplication.instance() or QApplication([])
+    form = ParamForm()
+    with tempfile.TemporaryDirectory() as proj:
+        form.set_project_dir(proj)
+        meta_click = KeywordMeta(
+            keyword_id="mobile_element_click", name="点击", category="Mobile",
+            params=[ParamMeta(param_id="locator", name="定位符", required=True)])
+        step = Step("mobile_element_click", params=[ParamValue("locator", "")])
+        form.show_step(step, meta_click)
+        row = form._param_rows.get("locator")
+        texts = [b.text() for b in row.findChildren(QPushButton)] if row else []
+        has_pic = "选择图片…" in texts
+        meta_input = KeywordMeta(
+            keyword_id="mobile_element_text_input", name="输入", category="Mobile",
+            params=[ParamMeta(param_id="locator", name="定位符", required=True)])
+        step2 = Step("mobile_element_text_input", params=[ParamValue("locator", "")])
+        form.show_step(step2, meta_input)
+        app.processEvents()
+        row2 = form._param_rows.get("locator")
+        texts2 = [b.text() for b in row2.findChildren(QPushButton)] if row2 else []
+        no_pic = "选择图片…" not in texts2
+        ok = has_pic and no_pic
+    _ = app
     print("参数表单 picture 选图按钮(白名单显/非白名单隐):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_picture_whitelist_and_threshold(),
-        test_picture_locator_for_path(),
-        test_resolve_image_relative_via_project_path(),
-        test_paths_cross_platform(),
-        test_param_form_picture_button(),
-    ])
-    print("\n总结:", "✅ picture 定位规则全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

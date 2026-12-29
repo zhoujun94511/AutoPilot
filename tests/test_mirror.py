@@ -1,5 +1,7 @@
 """阶段18 交互镜像（离线）：scrcpy 控制报文编码 + 坐标映射 + WDA 动作 JSON。"""
 
+import pytest
+
 import os
 import struct
 import sys
@@ -15,49 +17,132 @@ except Exception:
 _APP = None
 
 
-def test_mirror_start_no_device() -> bool:
+def test_mirror_start_no_device() -> None:
     """无真机：before_start 拦截，不调用 session_provider。"""
-    try:
-        global _APP
-        from PyQt6.QtWidgets import QApplication
-        from autopilot.ui.widgets.mirror_panel import MirrorPanel
-        _APP = QApplication.instance() or QApplication([])
-        p = MirrorPanel()
-        called = {"n": 0}
-        p.before_start = lambda: False
-        p.session_provider = lambda: (called.__setitem__("n", called["n"] + 1), None)[1]
-        p.set_mobile_available(True)
-        p.btn_live.setChecked(True)
-        ok = called["n"] == 0 and not p.btn_live.isChecked() and not p.active()
-    except Exception as e:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        print("镜像无设备启动拦截: ⏭ 跳过(", e, ")")
-        return True
+    global _APP
+    from PyQt6.QtWidgets import QApplication
+    from autopilot.ui.widgets.mirror_panel import MirrorPanel
+    _APP = QApplication.instance() or QApplication([])
+    p = MirrorPanel()
+    called = {"n": 0}
+    p.before_start = lambda: False
+    p.session_provider = lambda: (called.__setitem__("n", called["n"] + 1), None)[1]
+    p.set_mobile_available(True)
+    p.btn_live.setChecked(True)
+    ok = called["n"] == 0 and not p.btn_live.isChecked() and not p.active()
     print("镜像 before_start 拦截:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_mirror_mobile_unavailable() -> bool:
+def test_mirror_mobile_unavailable() -> None:
     """set_mobile_available(False) 禁用开始按钮。"""
-    try:
-        global _APP
-        from PyQt6.QtWidgets import QApplication
-        from autopilot.ui.widgets.mirror_panel import MirrorPanel
-        _APP = QApplication.instance() or QApplication([])
-        p = MirrorPanel()
-        p.set_mobile_available(False)
-        ok = not p.btn_live.isEnabled()
-    except Exception as e:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        print("镜像按钮禁用: ⏭ 跳过(", e, ")")
-        return True
+    global _APP
+    from PyQt6.QtWidgets import QApplication
+    from autopilot.ui.widgets.mirror_panel import MirrorPanel
+    _APP = QApplication.instance() or QApplication([])
+    p = MirrorPanel()
+    p.set_mobile_available(False)
+    ok = not p.btn_live.isEnabled()
     print("镜像无真机禁用开始:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_scrcpy_control_encode() -> bool:
+def test_mirror_shows_detected_adb_state_and_clears_after_reconnect(monkeypatch, caplog):
+    from tests.test_mirror_stale_recovery import _ensure_qt
+    from autopilot.mobile import adb
+    from autopilot.ui.device_monitor import DeviceMonitor
+    from autopilot.ui.widgets.mirror_panel import MirrorPanel
+
+    _ensure_qt()
+    panel = MirrorPanel()
+    monitor = DeviceMonitor()
+    monitor.androidDiagnosticChanged.connect(panel.set_android_device_hint)
+    serial = "private-device.test:5000"
+    states = iter([f"{serial}\tunauthorized", f"{serial}\tno permissions (check udev rules)", f"{serial}\tdevice"])
+    monkeypatch.setattr(adb, "ensure_adb", lambda: "adb")
+    monkeypatch.setattr(adb, "run_adb", lambda args: next(states))
+    for expected in ("允许 USB 调试", "udev"):
+        assert monitor._android() == []
+        panel.set_mobile_available(False)
+        assert expected in panel.btn_live.toolTip()
+        assert serial not in panel.btn_live.toolTip() + caplog.text
+    assert monitor._android() == [serial]
+    panel.set_mobile_available(True)
+    assert panel.btn_live.isEnabled() and "udev" not in panel.btn_live.toolTip()
+    panel.close()
+
+
+def test_adb_failure_hides_raw_tool_output(monkeypatch):
+    from unittest.mock import Mock
+    from autopilot.mobile import adb
+    from autopilot.ui.device_monitor import DeviceMonitor
+
+    monkeypatch.setattr(adb, "ensure_adb", lambda: "adb")
+    monkeypatch.setattr(adb, "run_adb", Mock(side_effect=OSError("private-device.test:5000")))
+    monitor = DeviceMonitor()
+    assert monitor._android() == []
+    assert "adb devices" in monitor.android_hint
+    assert "private-device" not in monitor.android_hint
+
+
+def test_mirror_reports_scrcpy_dependency_only_when_no_other_source(monkeypatch):
+    from tests.test_mirror_stale_recovery import _ensure_qt
+    from autopilot.inspector.stream import mirror_dependencies
+    from autopilot.inspector.stream.factory import make_source
+    from autopilot.inspector.stream.polling_source import PollingScreenSource
+    from autopilot.ui.widgets.mirror_panel import MirrorPanel
+
+    _ensure_qt()
+    def absent(name):
+        raise ModuleNotFoundError(name, name=name)
+
+    monkeypatch.setattr(mirror_dependencies, "import_module", absent)
+    panel = MirrorPanel()
+    panel.session_provider = lambda: ("android", {"serial": "device"}, None)
+    panel.set_mobile_available(True)
+    panel.request_start()
+    assert not panel.active() and not panel.btn_live.isChecked()
+    assert "PyAV" in panel.lbl.text() and ".[mirror]" in panel.lbl.text()
+    assert isinstance(make_source("android", {"grab": lambda: b""}), PollingScreenSource)
+    panel.close()
+
+
+@pytest.mark.parametrize("allow_fallback", [False, True])
+def test_mirror_decode_setup_failure_skips_restart_and_preserves_reason(monkeypatch, tmp_path, allow_fallback):
+    from autopilot.inspector.stream import mirror_dependencies
+    from autopilot.inspector.stream.avf_source import AvfScreenSource
+    from autopilot.ui.widgets.mirror_panel import MirrorPanel
+    from tests.test_mirror_stale_recovery import _ensure_qt, _make_device_mixin_stub
+
+    _ensure_qt()
+    def broken_library(name):
+        raise ImportError(f"{name} native library unavailable")
+
+    monkeypatch.setattr(mirror_dependencies, "import_module", broken_library)
+    panel = MirrorPanel()
+    helper = tmp_path / "ios-avf-capture"
+    helper.touch()
+    source = AvfScreenSource(helper_path=str(helper))
+    panel._source = source
+    owner = _make_device_mixin_stub(avf_active=True)
+    owner.mirror = panel
+    handoffs = []
+    owner._handoff_to_mjpeg = lambda reason: handoffs.append(reason) or True
+    panel.video_fallback = owner._on_mirror_video_failed
+    source.failed.connect(panel._on_failed)
+    monkeypatch.setattr("autopilot.mobile.ios_mirror.allows_mjpeg_fallback", lambda: allow_fallback)
+    source.run()
+    assert source.setup_failed and owner._mirror_avf_retries == 0
+    assert panel.active() is allow_fallback
+    assert len(handoffs) == int(allow_fallback)
+    assert not panel._first_frame_timer.isActive()
+    assert "PyAV" in panel.lbl.text() and "加载失败" in panel.lbl.text()
+    assert "未安装" not in panel.lbl.text()
+    panel.stop(blocking=True)
+    panel.close()
+
+
+def test_scrcpy_control_encode() -> None:
     from autopilot.inspector.stream import _scrcpy_core as c
     touch = c.build_touch(c._ACT_DOWN, 100, 200, 1080, 1920)
     # 类型字节=2(TOUCH) + action=0 + touch_id + x + y + w + h + pressure + ab + buttons
@@ -78,7 +163,7 @@ def test_scrcpy_control_encode() -> bool:
     scroll_ok = (st == c._CTRL_SCROLL and hs == 32767 and vs == -32767 and sbtn == 0)
     ok = touch_ok and text_ok and key_ok and back_ok and scroll_ok
     print("scrcpy 控制报文编码:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 # noinspection PyMethodMayBeStatic,PyUnusedLocal
@@ -107,40 +192,35 @@ class _FakeSink:
         self.calls.append(("scroll", round(x), round(y)))
 
 
-def test_mirror_gestures() -> bool:
-    try:
-        global _APP
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtGui import QImage
-        from PyQt6.QtCore import QPointF
-        from autopilot.ui.widgets.mirror_panel import MirrorPanel
-        _APP = QApplication.instance() or QApplication([])
-        p = MirrorPanel()
-        # 帧 100x200；设备坐标 200x400 → 映射系数 2（点击/拖拽坐标×2）
-        sink = _FakeSink((200, 400))
-        p._control = sink
-        img = QImage(100, 200, QImage.Format.Format_RGB32); img.fill(0)
-        p._on_frame(img)
-        size_ok = p._frame_size == (100, 200)
-        # 点击：press≈release → tap，坐标×2
-        p._on_press(QPointF(10, 20)); p._on_release(QPointF(11, 21))
-        tap_ok = sink.calls[-1] == ("tap", 20, 40)
-        # 拖拽：超过阈值 → swipe
-        p._on_press(QPointF(10, 20)); p._on_release(QPointF(60, 120))
-        swipe_ok = sink.calls[-1] == ("swipe", 20, 40, 120, 240)
-        # 系统键 + 文本
-        p._key("home"); p._control.text("ab")
-        key_ok = ("key", "home") in sink.calls and ("text", "ab") in sink.calls
-        ok = size_ok and tap_ok and swipe_ok and key_ok
-    except Exception as e:  # noqa: BLE001
-        import traceback; traceback.print_exc()
-        print("镜像手势→控制: ⏭ 跳过(", e, ")")
-        return True
+def test_mirror_gestures() -> None:
+    global _APP
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtGui import QImage
+    from PyQt6.QtCore import QPointF
+    from autopilot.ui.widgets.mirror_panel import MirrorPanel
+    _APP = QApplication.instance() or QApplication([])
+    p = MirrorPanel()
+    # 帧 100x200；设备坐标 200x400 → 映射系数 2（点击/拖拽坐标×2）
+    sink = _FakeSink((200, 400))
+    p._control = sink
+    img = QImage(100, 200, QImage.Format.Format_RGB32); img.fill(0)
+    p._on_frame(img)
+    size_ok = p._frame_size == (100, 200)
+    # 点击：press≈release → tap，坐标×2
+    p._on_press(QPointF(10, 20)); p._on_release(QPointF(11, 21))
+    tap_ok = sink.calls[-1] == ("tap", 20, 40)
+    # 拖拽：超过阈值 → swipe
+    p._on_press(QPointF(10, 20)); p._on_release(QPointF(60, 120))
+    swipe_ok = sink.calls[-1] == ("swipe", 20, 40, 120, 240)
+    # 系统键 + 文本
+    p._key("home"); p._control.text("ab")
+    key_ok = ("key", "home") in sink.calls and ("text", "ab") in sink.calls
+    ok = size_ok and tap_ok and swipe_ok and key_ok
     print("镜像手势→控制(坐标映射):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_wda_control_sink() -> bool:
+def test_wda_control_sink() -> None:
     """WdaControlSink 用假 client 校验下发的动作形态。"""
     from autopilot.inspector.stream.control import WdaControlSink
 
@@ -172,10 +252,10 @@ def test_wda_control_sink() -> bool:
     misc_ok = ("keys", "hi") in fw.log and ("home",) in fw.log
     ok = res_ok and tap_ok and swipe_ok and misc_ok
     print("WDA 控制汇动作:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_scrcpy_sink_keys() -> bool:
+def test_scrcpy_sink_keys() -> None:
     """系统键接线：power 必须注入 KEYCODE_POWER(锁屏/唤醒)，而非 SET_SCREEN_POWER_MODE；
     rotate 走 core.rotate()。真机实测 SET_SCREEN_POWER_MODE/ROTATE_DEVICE 在该机无效。"""
     from autopilot.inspector.stream.control import ScrcpyControlSink
@@ -206,10 +286,10 @@ def test_scrcpy_sink_keys() -> bool:
     rotate_ok = ("rotate",) in rec.calls
     ok = power_ok and no_setpower and rotate_ok
     print("scrcpy 系统键接线(power→keycode26 / rotate):", "✅" if ok else "❌", rec.calls)
-    return ok
+    assert ok
 
 
-def test_scrcpy_text_unicode() -> bool:
+def test_scrcpy_text_unicode() -> None:
     """Android 文本注入：ASCII 走 INJECT_TEXT；非 ASCII(中文)走剪贴板+粘贴(scrcpy 注入会丢)。"""
     from autopilot.inspector.stream._scrcpy_core import ScrcpyCore
     core = ScrcpyCore("x")
@@ -223,35 +303,29 @@ def test_scrcpy_text_unicode() -> bool:
     cn_ok = rec[-1][0] == "clip" and rec[-1][1] == "你好" and rec[-1][2] is True
     ok = bool(ascii_ok and cn_ok)
     print("Android 文本注入(ASCII/中文分流):", "✅" if ok else "❌", [r[0] for r in rec])
-    return ok
+    assert ok
 
 
-def test_mirror_ime_input() -> bool:
+def test_mirror_ime_input() -> None:
     """输入法提交(中文)经 inputMethodEvent → 视图 textInput 信号携带 commitString。"""
-    try:
-        global _APP
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtGui import QInputMethodEvent
-        from autopilot.ui.widgets.mirror_panel import _MirrorView
-        _APP = QApplication.instance() or QApplication([])
-        v = _MirrorView()
-        got = []
-        # noinspection PyUnresolvedReferences
-        v.textInput.connect(got.append)
-        ev = QInputMethodEvent()
-        ev.setCommitString("你好世界")
-        v.inputMethodEvent(ev)
-        ok = got == ["你好世界"]
-    except Exception as e:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        print("镜像中文输入(IME): ⏭ 跳过(", e, ")")
-        return True
+    global _APP
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtGui import QInputMethodEvent
+    from autopilot.ui.widgets.mirror_panel import _MirrorView
+    _APP = QApplication.instance() or QApplication([])
+    v = _MirrorView()
+    got = []
+    # noinspection PyUnresolvedReferences
+    v.textInput.connect(got.append)
+    ev = QInputMethodEvent()
+    ev.setCommitString("你好世界")
+    v.inputMethodEvent(ev)
+    ok = got == ["你好世界"]
     print("镜像中文输入(IME→textInput):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_scrcpy_get_clipboard() -> bool:
+def test_scrcpy_get_clipboard() -> None:
     """Android 读剪贴板：发 GET_CLIPBOARD(8,0)，解析控制 socket 回的 CLIPBOARD 设备消息。"""
     import struct
     from autopilot.inspector.stream._scrcpy_core import ScrcpyCore
@@ -285,10 +359,10 @@ def test_scrcpy_get_clipboard() -> bool:
     sent_ok = bool(fake.sent) and fake.sent[0] == struct.pack(">BB", 8, 0)       # GET_CLIPBOARD
     ok = bool(got == "设备剪贴板内容✓" and sent_ok)
     print("Android 读剪贴板(GET_CLIPBOARD 解析):", "✅" if ok else "❌", repr(got))
-    return ok
+    assert ok
 
 
-def test_wda_lock_toggle() -> bool:
+def test_wda_lock_toggle() -> None:
     """iOS 锁屏键应切换：已锁→解锁(唤醒)、未锁→锁屏，否则锁了无法唤醒。"""
     from autopilot.inspector.stream.control import WdaControlSink
 
@@ -313,44 +387,38 @@ def test_wda_lock_toggle() -> bool:
     WdaControlSink(b).key("lock")           # 未锁 → 锁屏
     ok = a.calls == ["unlock"] and b.calls == ["lock"]
     print("iOS 锁屏键切换(锁↔唤醒):", "✅" if ok else "❌", (a.calls, b.calls))
-    return ok
+    assert ok
 
 
-def test_mirror_screenshot_save() -> bool:
+def test_mirror_screenshot_save() -> None:
     """「设备截图」保存当前帧为 PNG（平台无关）。"""
+    import os
+    import shutil
+    import tempfile
+    global _APP
+    from PyQt6.QtWidgets import QApplication, QFileDialog
+    from PyQt6.QtGui import QImage
+    from autopilot.ui.widgets.mirror_panel import MirrorPanel
+    _APP = QApplication.instance() or QApplication([])
+    p = MirrorPanel()
+    img = QImage(8, 8, QImage.Format.Format_RGB32)
+    img.fill(0x3366CC)
+    p._on_frame(img)                    # 喂一帧 → 缓存 _last_frame
+    d = tempfile.mkdtemp()
+    target = os.path.join(d, "shot.png")
+    orig = QFileDialog.getSaveFileName
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (target, "图片 (*.png)"))
     try:
-        import os
-        import shutil
-        import tempfile
-        global _APP
-        from PyQt6.QtWidgets import QApplication, QFileDialog
-        from PyQt6.QtGui import QImage
-        from autopilot.ui.widgets.mirror_panel import MirrorPanel
-        _APP = QApplication.instance() or QApplication([])
-        p = MirrorPanel()
-        img = QImage(8, 8, QImage.Format.Format_RGB32)
-        img.fill(0x3366CC)
-        p._on_frame(img)                    # 喂一帧 → 缓存 _last_frame
-        d = tempfile.mkdtemp()
-        target = os.path.join(d, "shot.png")
-        orig = QFileDialog.getSaveFileName
-        QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (target, "图片 (*.png)"))
-        try:
-            p._save_screenshot()            # 用户选路径(此处 monkeypatch 返回 target)
-        finally:
-            QFileDialog.getSaveFileName = orig
-        ok = os.path.exists(target) and os.path.getsize(target) > 0
-        shutil.rmtree(d, ignore_errors=True)
-    except Exception as e:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        print("镜像设备截图: ⏭ 跳过(", e, ")")
-        return True
+        p._save_screenshot()            # 用户选路径(此处 monkeypatch 返回 target)
+    finally:
+        QFileDialog.getSaveFileName = orig
+    ok = os.path.exists(target) and os.path.getsize(target) > 0
+    shutil.rmtree(d, ignore_errors=True)
     print("镜像设备截图(保存当前帧):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_scrcpy_extra_encode() -> bool:
+def test_scrcpy_extra_encode() -> None:
     """新增控制报文：展开通知/收起面板·电源·旋转·set_clipboard 的字节编码。"""
     import struct
     from autopilot.inspector.stream import _scrcpy_core as c
@@ -364,10 +432,10 @@ def test_scrcpy_extra_encode() -> bool:
           and power == struct.pack(">Bb", 10, 0)
           and pt == c._CTRL_SET_CLIPBOARD and paste is True and ln == 2 and clip[14:] == b"hi")
     print("scrcpy 扩展报文编码:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_capabilities() -> bool:
+def test_capabilities() -> None:
     """两平台能力集：Android 有面板/旋转/电源、无锁屏；iOS 有锁屏/读剪贴板、无 back/rotate。"""
     from autopilot.inspector.stream.control import ScrcpyControlSink, WdaControlSink
 
@@ -382,34 +450,29 @@ def test_capabilities() -> bool:
           and {"home", "lock", "clipboard_get", "double_tap"} <= wc
           and "back" not in wc and "rotate" not in wc)
     print("平台能力集:", "✅" if ok else "❌", f"(android {len(ac)} / ios {len(wc)})")
-    return ok
+    assert ok
 
 
-def test_coord_clamp() -> bool:
+def test_coord_clamp() -> None:
     """越界点击（letterbox 区域）应钳到设备坐标边界内。"""
-    try:
-        global _APP
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtGui import QImage
-        from PyQt6.QtCore import QPointF
-        from autopilot.ui.widgets.mirror_panel import MirrorPanel
-        _APP = QApplication.instance() or QApplication([])
-        p = MirrorPanel()
-        p._control = _FakeSink((200, 400))
-        img = QImage(100, 200, QImage.Format.Format_RGB32); img.fill(0); p._on_frame(img)
-        # 帧 100x200，设备 200x400 → ×2；点 (-5,-5) 钳到 (0,0)，(120,220) 钳到 (100,200)→(200,400)
-        assert p._to_device(QPointF(-5, -5)) == (0, 0)
-        assert p._to_device(QPointF(120, 220)) == (200, 400)
-        ok = True
-    except Exception as e:  # noqa: BLE001
-        import traceback; traceback.print_exc()
-        print("坐标钳制: ⏭ 跳过(", e, ")")
-        return True
+    global _APP
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtGui import QImage
+    from PyQt6.QtCore import QPointF
+    from autopilot.ui.widgets.mirror_panel import MirrorPanel
+    _APP = QApplication.instance() or QApplication([])
+    p = MirrorPanel()
+    p._control = _FakeSink((200, 400))
+    img = QImage(100, 200, QImage.Format.Format_RGB32); img.fill(0); p._on_frame(img)
+    # 帧 100x200，设备 200x400 → ×2；点 (-5,-5) 钳到 (0,0)，(120,220) 钳到 (100,200)→(200,400)
+    assert p._to_device(QPointF(-5, -5)) == (0, 0)
+    assert p._to_device(QPointF(120, 220)) == (200, 400)
+    ok = True
     print("坐标钳制(letterbox):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_appium_mirror_control_sink() -> bool:
+def test_appium_mirror_control_sink() -> None:
     """镜像控制按 backend 分支：wda 只走 WdaControlSink，appium 只走 AppiumControlSink。"""
     from autopilot.inspector.stream.control import AppiumControlSink, WdaControlSink
     from autopilot.keywords.mobile.driver import AppiumManager, mirror_control_sink
@@ -437,17 +500,11 @@ def test_appium_mirror_control_sink() -> bool:
 
     ok = appium_ok and wda_ok and no_client
     print("镜像控制 backend 分支(wda/appium 隔离):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_scrcpy_control_encode(), test_mirror_gestures(), test_wda_control_sink(),
-              test_appium_mirror_control_sink(),
-              test_scrcpy_sink_keys(), test_scrcpy_text_unicode(), test_mirror_ime_input(),
-              test_scrcpy_get_clipboard(), test_wda_lock_toggle(), test_mirror_screenshot_save(),
-              test_scrcpy_extra_encode(), test_capabilities(), test_coord_clamp()])
-    print("\n总结:", "✅ 交互镜像全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

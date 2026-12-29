@@ -12,12 +12,27 @@ import os
 
 import pytest
 
-from tests.headless_dialogs import stub_modal_dialogs
+from tests.headless_dialogs import isolate_main_window_startup, stub_modal_dialogs
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # 用例不得继承开发机 .env：intent CLI 等入口会 load_project_dotenv，
 # 一旦加载，本机的 AUTOPILOT_INTENT_VISION / 厂商 Key 会残留到后续所有用例。
 os.environ["AUTOPILOT_NO_DOTENV"] = "1"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _default_test_settings(tmp_path_factory):
+    """普通 pytest 运行默认使用临时应用配置，调用者可以指定已有测试配置。"""
+    with pytest.MonkeyPatch.context() as env:
+        if not os.environ.get("AUTOPILOT_CONFIG_DIR"):
+            env.setenv("AUTOPILOT_CONFIG_DIR", str(tmp_path_factory.mktemp("autopilot_config")))
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_gui_startup(_default_test_settings):
+    with isolate_main_window_startup():
+        yield
 
 
 @pytest.fixture(autouse=True)

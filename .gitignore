@@ -32,6 +32,8 @@ skills-lock.json
 Thumbs.db
 
 # Local-only bulk / scratch (do not commit)
+# GitHub Actions：workflow 只留本机，不提交
+.github/
 referencedata/
 reverse/
 screenshots/
@@ -91,3 +93,5 @@ platform.url
 # Vue frontend（管理台已迁至 AutoPilot_Console；遗留路径忽略）
 managementconsole/frontend/node_modules/
 managementconsole/frontend/dist/
+
+dist-core/

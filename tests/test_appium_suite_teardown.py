@@ -30,6 +30,7 @@ def test_register_and_stop_started_servers():
 
 def test_run_cases_calls_appium_teardown(monkeypatch):
     from autopilot.engine import suite as suite_mod
+    from autopilot.engine.executor import RunResult
     from autopilot.model.testcase import Shell, TestCase
 
     called: list[bool] = []
@@ -38,20 +39,14 @@ def test_run_cases_calls_appium_teardown(monkeypatch):
         called.append(True)
 
     monkeypatch.setattr(suite_mod, "_teardown_suite_appium", _fake_teardown)
-    monkeypatch.setattr(
-        suite_mod,
-        "Executor",
-        type(
-            "E",
-            (),
-            {
-                "__init__": lambda *a, **k: None,
-                "run_testcase": lambda self, testcase: type(
-                    "RR", (), {"passed": True, "case_name": testcase.name, "results": []}
-                )(),
-            },
-        ),
-    )
+    class FakeExecutor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run_testcase(self, testcase):
+            return RunResult(case_name=testcase.name)
+
+    monkeypatch.setattr(suite_mod, "Executor", FakeExecutor)
 
     tc = TestCase(name="t")
     tc.case = Shell(name="main")

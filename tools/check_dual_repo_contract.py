@@ -431,6 +431,63 @@ def check_mobile_session_semantics(ide_root: Path, platform_root: Path) -> None:
         raise RuntimeError("移动会话语义对齐失败 — " + "; ".join(missing))
 
 
+def check_webui_xml_sync(ide_root: Path, platform_root: Path) -> None:
+    """Web 关键字元数据 webui.xml 须字节一致（含 risk_level='irreversible'）。"""
+    _check_pkg_file_sync(
+        ide_root / "autopilot",
+        platform_root / "autopilot_platform" / "ap",
+        ["metadata/keyword_defs/webui.xml"],
+        label="Web 关键字元数据",
+    )
+
+
+def check_adb_url_scheme_semantics(ide_root: Path, platform_root: Path) -> None:
+    """AUD-2026-10 URL Scheme 校验须双仓对齐。"""
+    ide_adb = (ide_root / "autopilot" / "mobile" / "adb.py").read_text(encoding="utf-8")
+    plat_adb = (
+        platform_root / "autopilot_platform" / "ap" / "mobile" / "adb.py"
+    ).read_text(encoding="utf-8")
+    ide_sess = (
+        ide_root / "autopilot" / "keywords" / "mobile" / "session.py"
+    ).read_text(encoding="utf-8")
+    plat_sess = (
+        platform_root / "autopilot_platform" / "ap" / "keywords" / "mobile" / "session.py"
+    ).read_text(encoding="utf-8")
+    missing: list[str] = []
+    for label, text in (("IDE adb", ide_adb), ("Platform adb", plat_adb)):
+        if "def require_url_scheme" not in text:
+            missing.append(f"{label} 缺 require_url_scheme")
+    for label, text in (("IDE session", ide_sess), ("Platform session", plat_sess)):
+        if "require_url_scheme(" not in text:
+            missing.append(f"{label} 缺 require_url_scheme 调用")
+    if missing:
+        raise RuntimeError("URL Scheme 安全校验双仓同步失败 — " + "; ".join(missing))
+
+
+def check_ios_bootstrap_semantics(ide_root: Path, platform_root: Path) -> None:
+    """iOS 工具链关键能力（go-ios zip 解包 + pmd3 --serial 动态探测 + 多机隧道隔离）双仓对齐。"""
+    ide_ib = (
+        ide_root / "autopilot" / "mobile" / "ios_bootstrap.py"
+    ).read_text(encoding="utf-8")
+    plat_ib = (
+        platform_root / "autopilot_platform" / "ap" / "mobile" / "ios_bootstrap.py"
+    ).read_text(encoding="utf-8")
+    needles = (
+        "def _extract_goios_zip",
+        "def pmd3_forward_device_flag",
+        "def pmd3_forward_cmd",
+        "def other_goios_tunnel_running",
+    )
+    missing: list[str] = []
+    for needle in needles:
+        if needle not in ide_ib:
+            missing.append(f"IDE ios_bootstrap 缺 {needle!r}")
+        if needle not in plat_ib:
+            missing.append(f"Platform ios_bootstrap 缺 {needle!r}")
+    if missing:
+        raise RuntimeError("iOS bootstrap 双仓语义对齐失败 — " + "; ".join(missing))
+
+
 def check_mobile_xapk_semantics(ide_root: Path, platform_root: Path) -> None:
     """XAPK 装包路径须两边语义对齐（允许 PackageError import 分叉）。"""
     ide_xapk = ide_root / "autopilot" / "mobile" / "xapk.py"
@@ -449,6 +506,7 @@ def check_mobile_xapk_semantics(ide_root: Path, platform_root: Path) -> None:
     needles = (
         'ANDROID_PACKAGE_SUFFIXES = (".apk", ".apex", ".xapk")',
         "def extract_xapk_apks",
+        "safe_extractall",
         "def install_android_package",
         "install-multiple",
         "install_android_package(",
@@ -786,6 +844,7 @@ def check_contracts(ide_root: Path, platform_root: Path) -> None:
     check_http_keyword_sync(ide_root, platform_root)
     check_job_platforms_sync(ide_root, platform_root)
     check_web_keyword_sync(ide_root, platform_root)
+    check_webui_xml_sync(ide_root, platform_root)
     check_intent_stack_sync(ide_root, platform_root)
     check_keywords_registry_sync(ide_root, platform_root)
     check_data_ssh_keyword_sync(ide_root, platform_root)
@@ -797,6 +856,8 @@ def check_contracts(ide_root: Path, platform_root: Path) -> None:
     check_engine_core_sync(ide_root, platform_root)
     check_mobile_session_semantics(ide_root, platform_root)
     check_wda_press_button_timeout(ide_root, platform_root)
+    check_adb_url_scheme_semantics(ide_root, platform_root)
+    check_ios_bootstrap_semantics(ide_root, platform_root)
     check_mobile_xapk_semantics(ide_root, platform_root)
     check_settings_security_semantics(ide_root, platform_root)
     check_platform_ap_runtime_deps(platform_root)

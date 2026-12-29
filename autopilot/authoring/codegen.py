@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from uuid import uuid4
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from .contract import (
     clamp_max_steps,
 )
 from .registry_catalog import allowed_keyword_ids
+from .secrets import restore_secrets, restore_step_params
 
 #: 规划阶段常用、但不在关键字 XML schema 内的键 → 并入 remark
 _HINT_PARAM_KEYS = frozenset({"target", "hint", "label"})
@@ -162,17 +164,24 @@ def _tag_for_steps(steps: list[GeneratedStep]) -> str:
 
 
 def draft_to_testcase(draft: AuthoringDraft) -> TestCase:
-    """把 Authoring 草稿建成正式 ``TestCase`` 模型。"""
+    """把 Authoring 草稿建成正式 ``TestCase`` 模型（仅在生成可执行用例时还原敏感占位符）。"""
     case_steps: list[Step] = []
     platform = (draft.platform or "").strip().lower()
+    secret_map = getattr(draft, "secret_map", None) or {}
     for s in draft.steps:
-        params, hints = normalize_step_params(
-            s.keyword_id, s.params, platform=platform
+        raw_params = (
+            restore_step_params(s.params, secret_map) if secret_map else s.params
         )
+        params, hints = normalize_step_params(
+            s.keyword_id, raw_params, platform=platform
+        )
+        comment = s.comment or s.keyword_id
+        if secret_map:
+            comment = restore_secrets(comment, secret_map)
         case_steps.append(
             Step(
                 keyword_id=s.keyword_id,
-                comment=s.comment or s.keyword_id,
+                comment=comment,
                 remark=_step_remark(hints),
                 is_run=True,
                 params=[ParamValue(param_id=k, value=v) for k, v in params.items()],
@@ -220,7 +229,9 @@ def save_draft_tc(
             if not cand.exists():
                 path = cand
                 break
-    save_testcase(draft_to_testcase(draft), str(path))
+    tc = draft_to_testcase(draft)
+    tc.automation_case_id = f"authored-case-{uuid4().hex}"
+    save_testcase(tc, str(path))
     if isinstance(getattr(draft, "decision_trace", None), dict) and draft.decision_trace:
         from .turn_trace import write_authoring_trace
 

@@ -1,5 +1,7 @@
 """阶段13.4 Public 工具补齐回归：CSV 生成 + Excel 写读 round-trip；附 aapt 回退 sanity。"""
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -16,7 +18,7 @@ from autopilot.keywords.registry import REGISTRY
 from autopilot.keywords.context import ExecutionContext
 
 
-def test_csv_create() -> bool:
+def test_csv_create() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "out.csv")
         REGISTRY["common_CSVFile_create"].func(
@@ -26,15 +28,11 @@ def test_csv_create() -> bool:
             lines = [ln.strip() for ln in f if ln.strip()]
     ok = lines == ["name,age", "alice,30", "bob,25"]
     print("CSV 生成:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_excel_roundtrip() -> bool:
-    try:
-        import openpyxl
-    except ImportError:
-        print("Excel 写读: ⏭ 跳过(无 openpyxl)")
-        return True
+def test_excel_roundtrip() -> None:
+    import openpyxl
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "book.xlsx")
         openpyxl.Workbook().save(path)            # 建空表
@@ -45,10 +43,10 @@ def test_excel_roundtrip() -> bool:
             ctx, filePosition="本地", filePath=path, rowIndex="2", colIndex="3", value="cell")
     ok = out == {"cell": "hello"}
     print("Excel 写入→读取 round-trip:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_aapt_fallback_sanity() -> bool:
+def test_aapt_fallback_sanity() -> None:
     # 不强制成功（取决于平台 zip）；只验证调用不抛、解析失败时回退路径可达
     from autopilot.mobile import aapt, apk
     try:
@@ -57,15 +55,13 @@ def test_aapt_fallback_sanity() -> bool:
         ok = empty is None
     except Exception as e:  # noqa: BLE001
         print("aapt 回退 sanity: ❌", e)
-        return False
+        pytest.fail('自检条件未满足')
     print("aapt 回退 sanity:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_csv_create(), test_excel_roundtrip(), test_aapt_fallback_sanity()])
-    print("\n总结:", "✅ Public 工具补齐全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

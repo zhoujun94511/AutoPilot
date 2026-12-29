@@ -146,6 +146,26 @@ class PlatformClient:
         _raise_for_status(r)
         return JobOut.from_dict(r.json())
 
+    def append_job_log(
+        self,
+        job_id: str,
+        runner_id: str,
+        text: str,
+        *,
+        replace: bool = False,
+        claimed_at: str = "",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = dict(self._claim_params(runner_id, claimed_at))
+        if replace:
+            params["replace"] = "true"
+        r = self._client.post(
+            self._url(f"/jobs/{job_id}/logs"),
+            params=params,
+            json={"text": str(text or "")},
+        )
+        _raise_for_status(r)
+        return r.json()
+
     def upload_report(self, job_id: str, runner_id: str, html_path: str, *, claimed_at: str = "") -> dict[str, Any]:
         p = Path(html_path)
         files = {"file": (p.name or "report.html", p.read_bytes(), "text/html")}
@@ -182,12 +202,24 @@ class PlatformClient:
 
     def download_artifact(self, artifact_id: str, dest_dir: str) -> str:
         import zipfile
-        r = self._client.get(self._url(f"/artifacts/{artifact_id}/download"))
-        _raise_for_status(r)
+
         root = Path(dest_dir)
         root.mkdir(parents=True, exist_ok=True)
         zip_path = root / "project.zip"
-        zip_path.write_bytes(r.content)
+        stream_fn = getattr(self._client, "stream", None)
+        if callable(stream_fn):
+            with self._client.stream(
+                "GET", self._url(f"/artifacts/{artifact_id}/download"), timeout=300.0
+            ) as r:
+                _raise_for_status(r)
+                with open(zip_path, "wb") as fh:
+                    for chunk in r.iter_bytes(chunk_size=1024 * 1024):
+                        if chunk:
+                            fh.write(chunk)
+        else:
+            r = self._client.get(self._url(f"/artifacts/{artifact_id}/download"))
+            _raise_for_status(r)
+            zip_path.write_bytes(r.content)
         extract = root / "project"
         extract.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -200,18 +232,36 @@ class PlatformClient:
     def download_app_build(self, build_id: str, dest_dir: str) -> str:
         from urllib.parse import unquote
 
-        r = self._client.get(self._url(f"/app-builds/{build_id}/download"))
-        _raise_for_status(r)
         root = Path(dest_dir)
         root.mkdir(parents=True, exist_ok=True)
-        name = "app.bin"
-        cd = r.headers.get("content-disposition") or ""
-        if "filename=" in cd:
-            part = cd.split("filename=", 1)[1].strip().strip("\"'")
-            if part:
-                name = Path(unquote(part)).name or name
-        path = root / name
-        path.write_bytes(r.content)
+        stream_fn = getattr(self._client, "stream", None)
+        if callable(stream_fn):
+            with self._client.stream(
+                "GET", self._url(f"/app-builds/{build_id}/download"), timeout=600.0
+            ) as r:
+                _raise_for_status(r)
+                name = "app.bin"
+                cd = r.headers.get("content-disposition") or ""
+                if "filename=" in cd:
+                    part = cd.split("filename=", 1)[1].strip().strip("\"'")
+                    if part:
+                        name = Path(unquote(part)).name or name
+                path = root / name
+                with open(path, "wb") as fh:
+                    for chunk in r.iter_bytes(chunk_size=1024 * 1024):
+                        if chunk:
+                            fh.write(chunk)
+        else:
+            r = self._client.get(self._url(f"/app-builds/{build_id}/download"))
+            _raise_for_status(r)
+            name = "app.bin"
+            cd = r.headers.get("content-disposition") or ""
+            if "filename=" in cd:
+                part = cd.split("filename=", 1)[1].strip().strip("\"'")
+                if part:
+                    name = Path(unquote(part)).name or name
+            path = root / name
+            path.write_bytes(r.content)
         return str(path.resolve())
 
 

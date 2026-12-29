@@ -5,6 +5,8 @@
 并通过 旧→模型→YAML→再导入 的 round-trip 保持结构等价。
 """
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -31,15 +33,15 @@ def _flatten(nodes):
     return out
 
 
-def test_import_ts() -> bool:
+def test_import_ts() -> None:
     ts = loader.load_testsuite(os.path.join(PROJ, "testcases", "testcases.ts"))
     ok = (ts.data_id == "suite001" and len(ts.before.steps) == 1
           and len(ts.after.steps) == 1)
     print("导入 .ts:", "✅" if ok else "❌", f"before={len(ts.before.steps)} after={len(ts.after.steps)}")
-    return ok
+    assert ok
 
 
-def test_import_tc_allnodes() -> bool:
+def test_import_tc_allnodes() -> None:
     tc = loader.load_testcase(os.path.join(PROJ, "testcases", "login", "login.tc"))
     flat = _flatten(tc.case.steps)
     types = {type(n).__name__ for n in flat}
@@ -53,10 +55,10 @@ def test_import_tc_allnodes() -> bool:
     ok = has_stepset and has_verbs and has_inner and cond_ok and len(loop_markers) == 2
     print("导入 .tc 全节点:", "✅" if ok else "❌",
           f"类型={types} 条件子步={len(cond.children) if cond else 0} 循环标记={len(loop_markers)}")
-    return ok
+    assert ok
 
 
-def test_import_map_locators() -> bool:
+def test_import_map_locators() -> None:
     mf = loader.load_mapfile(os.path.join(PROJ, "maps", "login.map"))
     login = mf.find("login")
     user = mf.find("userInput")
@@ -69,19 +71,19 @@ def test_import_map_locators() -> bool:
           and banner.locator.type == "CSS" and banner.locator.value == ".top-banner")
     print("导入 .map 全定位:", "✅" if ok else "❌",
           f"ID/XPATH/AND({len(submit.locator.properties)}属性)/CSS")
-    return ok
+    assert ok
 
 
-def test_import_properties() -> bool:
+def test_import_properties() -> None:
     cfg = dataconfig.load(os.path.join(PROJ, "config", "DataConfig.properties"))
     d = cfg.as_dict()
     ok = (d.get("baseUrl") == "http://www.example.com" and d.get("timeout") == "30"
           and cfg.comments.get("baseUrl") == "被测系统首页地址")
     print("导入 .properties:", "✅" if ok else "❌", d)
-    return ok
+    assert ok
 
 
-def test_roundtrip_stability() -> bool:
+def test_roundtrip_stability() -> None:
     """旧 .tc/.map → 模型 → YAML → 再导入，结构等价。"""
     tc = loader.load_testcase(os.path.join(PROJ, "testcases", "login", "login.tc"))
     mf = loader.load_mapfile(os.path.join(PROJ, "maps", "login.map"))
@@ -95,26 +97,21 @@ def test_roundtrip_stability() -> bool:
         d_mf2 = serializer.mapfile_to_dict(serializer.load(p2))
     ok = d_tc1 == d_tc2 and d_mf1 == d_mf2
     print("round-trip 稳定性:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_batch_run_legacy() -> bool:
+def test_batch_run_legacy() -> None:
     """整目录批量执行旧工程，不应崩溃（缺实现关键字降级 NOIMPL）。"""
     paths = discover_cases(PROJ)
     suite = run_directory(PROJ, fault_strategy=FaultStrategy.CONTINUE)
     ok = 1 <= len(paths) == len(suite.results)
     print("批量执行旧工程:", "✅" if ok else "❌",
           f"发现{len(paths)}用例 执行{len(suite.results)} 步骤统计={suite.step_counts()}")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_import_ts(), test_import_tc_allnodes(), test_import_map_locators(),
-        test_import_properties(), test_roundtrip_stability(), test_batch_run_legacy(),
-    ])
-    print("\n总结:", "✅ 旧工程导入回归全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,137 @@
+# Packaging blueprint for extracting the headless shared core package `autopilot-core`
+# from the AutoPilot IDE repository without PyQt6 / Inspector UI dependencies.
+#
+# Intended usage (see docs/architecture/CORE_PACKAGE_MIGRATION.md):
+#   Build in an isolated staging dir or CI job by copying this file to pyproject.toml
+#   and running `python -m build --wheel`.
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "autopilot-core"
+version = "0.1.0"
+description = "Headless keyword-driven test execution core for AutoPilot IDE and Autopilot-Platform Runner"
+readme = "docs/architecture/CORE_PACKAGE_MIGRATION.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE.txt" }
+keywords = ["autopilot", "automation", "testing", "keywords", "headless"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "lxml>=5.0",
+    "selenium>=4.20",
+    "httpx>=0.27",
+    "jsonpath-ng>=1.6",
+    "Jinja2>=3.1",
+    "openpyxl>=3.1",
+    "cryptography>=42.0",
+    "psutil>=5.9",
+    "PyYAML>=6.0",
+    "jsonschema>=4.20",
+]
+
+[project.optional-dependencies]
+# Android / iOS 移动端执行栈（按需安装，避免纯 HTTP/Web CI 宿主机拉取重量级移动端依赖）
+mobile = [
+    "Appium-Python-Client>=3.1",
+    "pyaxmlparser>=0.3",
+    "opencv-python-headless>=4.9",
+    "numpy>=1.26",
+    "pymobiledevice3>=11.17.0",
+    "adbutils>=2.8",
+]
+# Data / middleware keywords (graceful degradation when omitted)
+data = [
+    "redis>=5.0",
+    "paramiko>=3.4",
+    "SQLAlchemy>=2.0",
+    "kafka-python>=2.0",
+    "elasticsearch>=8.0",
+    "happybase>=1.2",
+]
+# Optional Playwright Web engine (AUTOPILOT_WEB_ENGINE=playwright; 装完需另行执行 python -m playwright install chromium)
+web_playwright = [
+    "playwright>=1.40",
+]
+# Backward-compatible alias for mobile transport extras
+mobile_extra = [
+    "adbutils>=2.8",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+    'tomli>=2.0; python_version < "3.11"',
+]
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+    "autopilot/__init__.py",
+    "autopilot/engine",
+    "autopilot/keywords",
+    "autopilot/intent",
+    "autopilot/model",
+    "autopilot/report",
+    "autopilot/runtime",
+    "autopilot/metadata",
+    "autopilot/mobile",
+    "autopilot/mgmt",
+]
+exclude = [
+    "autopilot/ui",
+    "autopilot/ui/**",
+    "autopilot/inspector",
+    "autopilot/inspector/**",
+    "autopilot/app",
+    "autopilot/app/**",
+    "autopilot/authoring",
+    "autopilot/authoring/**",
+    "autopilot/diagnostics",
+    "autopilot/diagnostics/**",
+    "autopilot/runner",
+    "autopilot/runner/**",
+    "**/__pycache__",
+    "**/*.pyc",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"contracts/jsonschema" = "autopilot/contracts/jsonschema"
+"contracts/VERSION" = "autopilot/contracts/VERSION"
+"contracts/runtime_contract.json" = "autopilot/contracts/runtime_contract.json"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "LICENSE.txt",
+    "pyproject.core.toml",
+    "docs/architecture/CORE_PACKAGE_MIGRATION.md",
+    "autopilot/__init__.py",
+    "autopilot/engine",
+    "autopilot/keywords",
+    "autopilot/intent",
+    "autopilot/model",
+    "autopilot/report",
+    "autopilot/runtime",
+    "autopilot/metadata",
+    "autopilot/mobile",
+    "autopilot/mgmt",
+    "contracts/jsonschema",
+    "contracts/VERSION",
+    "contracts/runtime_contract.json",
+]
+exclude = [
+    "autopilot/ui",
+    "autopilot/ui/**",
+    "autopilot/inspector",
+    "autopilot/inspector/**",
+    "**/__pycache__",
+    "**/*.pyc",
+]

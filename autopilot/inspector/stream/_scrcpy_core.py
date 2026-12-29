@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 import os
 import random
+import re
+import select
 import socket
 import struct
 import threading
@@ -24,6 +26,19 @@ import time
 from typing import Callable, Optional
 
 _log = logging.getLogger(__name__)
+_FALLBACK_UNSAFE_RE = re.compile(r"[;&|`$<>\n\r\x00'\"\\]")
+
+
+def _require_safe_fallback_text(value: str) -> str:
+    """无控制 socket 回退 adb shell 时的安全校验（防命令注入，P0-04）。"""
+    from ...mobile.adb import require_adb_input_safe_text
+
+    s = require_adb_input_safe_text(value)
+    if _FALLBACK_UNSAFE_RE.search(s):
+        raise ValueError(
+            f"adb 输入文本含 shell 元字符（AUD-2026-10）: {s[:80]!r}"
+        )
+    return s
 
 SERVER_VERSION = "4.0"
 
@@ -97,18 +112,6 @@ def build_set_clipboard(text: str, paste: bool = True, sequence: int = 0) -> byt
     return struct.pack(">BQ?i", _CTRL_SET_CLIPBOARD, sequence, paste, len(buf)) + buf
 
 
-def deps_ok() -> bool:
-    # noinspection PyBroadException
-    try:
-        # noinspection PyPackageRequirements
-        import av  # noqa: F401
-        # noinspection PyPackageRequirements
-        import adbutils  # noqa: F401
-        return True
-    except Exception:
-        return False
-
-
 class ScrcpyCore:
     """连接一台设备、把解码出的 RGB 帧通过 on_frame(rgb_bytes, w, h, stride) 回调出去。"""
 
@@ -138,8 +141,14 @@ class ScrcpyCore:
     def start(self) -> bool:
         # noinspection PyPackageRequirements
         import adbutils
-        self._device = (adbutils.adb.device(serial=self.serial) if self.serial
-                        else adbutils.adb.device_list()[0])
+        if self.serial:
+            self._device = adbutils.adb.device(serial=self.serial)
+        else:
+            devices = adbutils.adb.device_list()
+            if not devices:
+                self._fail("ADB 没有可用设备。请连接设备并在手机上允许 USB 调试")
+                return False
+            self._device = devices[0]
         if not self._deploy_server():
             self.stop()
             return False
@@ -216,7 +225,7 @@ class ScrcpyCore:
             f"max_fps={self.max_fps}" if self.max_fps else None,
             f"video_bit_rate={self.bitrate}" if self.bitrate else None,
             "video_codec_options=i-frame-interval=2",
-            "control=true", "audio=false",
+            "control=true", "audio=false", "clipboard_autosync=false",
         ]
         cmd = [c for c in cmd if c is not None]
         # noinspection PyBroadException
@@ -270,13 +279,29 @@ class ScrcpyCore:
             return False
 
     # ---- 控制（投递到设备；无控制 socket 时回退 adb shell input）----
+    @staticmethod
+    def _sendall(sock: socket.socket, payload: bytes) -> None:
+        sendall = getattr(sock, "sendall", None)
+        if callable(sendall):
+            sendall(payload)
+            return
+        view = memoryview(payload)
+        sent_total = 0
+        while sent_total < len(view):
+            n = sock.send(view[sent_total:].tobytes())
+            if n is None:
+                break
+            if n <= 0:
+                raise OSError("control socket closed during send")
+            sent_total += n
+
     def _send_control(self, payload: bytes) -> bool:
         if self._control_sock is None:
             return False
         # noinspection PyBroadException
         try:
             with self._control_lock:
-                self._control_sock.send(payload)
+                self._sendall(self._control_sock, payload)
             return True
         except Exception:
             return False
@@ -316,7 +341,8 @@ class ScrcpyCore:
             self.set_clipboard(s, paste=True)
             return
         if self._control_sock is None:
-            self._shell("input", "text", s.replace(" ", "%s"))
+            safe = _require_safe_fallback_text(s)
+            self._shell("input", "text", safe.replace(" ", "%s"))
             return
         self._send_control(build_text(s))
 
@@ -389,8 +415,9 @@ class ScrcpyCore:
 
     def set_clipboard(self, text: str, paste: bool = True) -> None:
         if not self._send_control(build_set_clipboard(text, paste)):
-            # 兜底：仅写入剪贴板（无法触发粘贴）
-            self._shell("am", "broadcast", "-a", "clipper.set", "-e", "text", text)
+            # 兜底：仅写入剪贴板（无法触发粘贴）；拒绝 shell 元字符防注入
+            safe = _require_safe_fallback_text(text)
+            self._shell("am", "broadcast", "-a", "clipper.set", "-e", "text", safe)
 
     def get_clipboard(self, timeout: float = 1.5) -> str:
         """读设备剪贴板：发 GET_CLIPBOARD，从控制 socket 读回设备消息(CLIPBOARD)。
@@ -406,7 +433,7 @@ class ScrcpyCore:
         try:
             with self._control_lock:
                 sock.settimeout(timeout)
-                sock.send(struct.pack(">BB", _CTRL_GET_CLIPBOARD, 0))
+                self._sendall(sock, struct.pack(">BB", _CTRL_GET_CLIPBOARD, 0))
                 for _ in range(6):                       # 跳过有限个非剪贴板消息
                     head = self._recv_exact(sock, 1)
                     if not head:
@@ -475,16 +502,24 @@ class ScrcpyCore:
                           bool(head_lo & _FLAG_CONFIG)))
 
     def _stream_loop(self) -> None:
-        # noinspection PyPackageRequirements
-        from av.codec import CodecContext
+        from .mirror_dependencies import create_video_decoder, MirrorSetupError
+
+        try:
+            codec = create_video_decoder("h264")
+        except MirrorSetupError as exc:
+            self._fail(str(exc))
+            self.alive = False
+            return
         # noinspection PyPackageRequirements
         from av.error import InvalidDataError
-        codec = CodecContext.create("h264", "r")
         buf = bytearray()
         while self.alive and self._video_sock is not None:
+            sock = self._video_sock
             try:
-                chunk = self._video_sock.recv(0x10000)
+                chunk = sock.recv(0x10000)
                 if chunk == b"":
+                    if self.alive:
+                        self._fail("设备已关闭 scrcpy 视频流。请检查 USB 连接后重新开始镜像")
                     break
                 buf.extend(chunk)
                 ready = ScrcpyCore.consume_packets(buf, self)
@@ -492,7 +527,14 @@ class ScrcpyCore:
                     continue
                 for frame_bytes, _pts, _key, _cfg in ready:
                     self._decode_emit(codec, frame_bytes)
-            except (BlockingIOError, InvalidDataError):
+            except BlockingIOError:
+                try:
+                    select.select([sock], [], [], 0.05)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    if not self.alive:
+                        break
+                    time.sleep(0.005)
+            except InvalidDataError:
                 time.sleep(0.005)
             except (ConnectionError, OSError) as e:
                 if self.alive:

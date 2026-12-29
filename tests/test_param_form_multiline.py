@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 
@@ -18,7 +20,7 @@ def _ensure_app():
     return _APP
 
 
-def test_multiline_rules() -> bool:
+def test_multiline_rules() -> None:
     from autopilot.ui.widgets.param_multiline_rules import is_multiline_param
     ok = (
         is_multiline_param("request")
@@ -29,10 +31,10 @@ def test_multiline_rules() -> bool:
         and not is_multiline_param("textBody")
     )
     print("多行规则白名单:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_param_form_multiline_editors() -> bool:
+def test_param_form_multiline_editors() -> None:
     _ensure_app()
     from PyQt6.QtWidgets import QLineEdit, QPlainTextEdit, QComboBox
     from autopilot.model.testcase import Step, ParamValue
@@ -102,13 +104,11 @@ def test_param_form_multiline_editors() -> bool:
     ok = ok_types and ok_write and ok_col and ok_out and ok_xml and ok_combo
     print("参数表单多行编辑:", "✅" if ok else "❌",
           dict(types=ok_types, write=ok_write, col=ok_col, out=ok_out, xml=ok_xml, combo=ok_combo))
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_multiline_rules(), test_param_form_multiline_editors()])
-    print("\n总结:", "✅" if ok else "❌")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

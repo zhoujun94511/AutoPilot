@@ -35,11 +35,11 @@ def test_platform_mode_requires_login(monkeypatch):
 
 def test_local_mode_requires_key(monkeypatch):
     monkeypatch.setenv("AUTOPILOT_AUTHORING_LLM_MODE", "local")
-    monkeypatch.setattr("autopilot.authoring.llm_client.vision_api_key", lambda: "")
+    monkeypatch.setattr("autopilot.authoring.llm_client.local_api_key", lambda: "")
     with pytest.raises(AuthoringError, match="AI 服务尚未就绪"):
         assert_llm_ready()
 
-    monkeypatch.setattr("autopilot.authoring.llm_client.vision_api_key", lambda: "sk-x")
+    monkeypatch.setattr("autopilot.authoring.llm_client.local_api_key", lambda: "sk-x")
     assert assert_llm_ready() == "local"
 
 

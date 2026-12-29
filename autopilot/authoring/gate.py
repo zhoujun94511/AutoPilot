@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from datetime import datetime, timezone
+from tempfile import NamedTemporaryFile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ..runtime.file_lock import exclusive_file_lock
 from .contract import AuthoringError
 
 #: 校验结论落盘文件（与草稿同目录），上传/入队时据此判断是否已验证
 AUTHORING_STATE_FILE = "_authoring.json"
+_CASE_MARKERS = (b"authoring:chain3", b"authored-case-", "AI 辅助编写（链路3）".encode())
 
 
 @dataclass
@@ -116,21 +121,27 @@ def upload_blocked_reason(
     return gate.message or "该 AI 用例尚未通过本地验证"
 
 
-def record_gate_result(case_path: str | Path, gate: GateResult) -> Path:
-    """把校验结论写到草稿目录的 sidecar，供后续上传/入队判断。"""
+def record_gate_result(case_path: str | Path, gate: GateResult, *, digest: str = "") -> Path:
     path = Path(case_path)
     state_path = path.parent / AUTHORING_STATE_FILE
-    state = _read_state(state_path)
-    state[path.name] = {
-        "chain": "3",
-        "allow_upload": bool(gate.allow_upload),
-        "verified_by": gate.verified_by,
-        "message": gate.message,
-    }
-    state_path.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    with exclusive_file_lock(str(path.parent / ".authoring-state.lock"), timeout=3.0):
+        state = _read_state(state_path)
+        state[path.name] = {
+            "chain": "3",
+            "sha256": digest or hashlib.sha256(path.read_bytes()).hexdigest(),
+            "allow_upload": bool(gate.allow_upload),
+            "verified_by": gate.verified_by,
+            "message": gate.message,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        stream = NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+        tmp = Path(stream.name)
+        try:
+            with stream:
+                json.dump(state, stream, ensure_ascii=False, indent=2, sort_keys=True)
+            tmp.replace(state_path)
+        finally:
+            tmp.unlink(missing_ok=True)
     return state_path
 
 
@@ -144,20 +155,47 @@ def _read_state(state_path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def is_authored_case(relative_path: str, content: bytes, *, subdir: str = "authored") -> bool:
+    return (subdir in Path(relative_path).parts[:-1]
+            or any(marker in content for marker in _CASE_MARKERS))
+
+
+def pending_case_digest(root: Path, relative_path: str, content: bytes, *, subdir: str = "authored") -> str:
+    path = root / relative_path
+    record = _read_state(path.parent / AUTHORING_STATE_FILE).get(path.name)
+    if not isinstance(record, dict):
+        if not is_authored_case(relative_path, content, subdir=subdir):
+            return ""
+        record = {}
+    digest = hashlib.sha256(content).hexdigest()
+    if record.get("allow_upload") is True and record.get("sha256") == digest:
+        return ""
+    return digest
+
+
+def pending_drafts(project_dir: str | Path, *, subdir: str = "authored") -> dict[str, str]:
+    from ..mgmt.entries import list_runnable_entries
+
+    root = Path(project_dir)
+    pending = {}
+    for entry in list_runnable_entries(str(root)):
+        if entry["kind"] == "case":
+            rel = entry["path"]
+            digest = pending_case_digest(root, rel, (root / rel).read_bytes(), subdir=subdir)
+            if digest:
+                pending[rel] = digest
+    return pending
+
+
 def unverified_drafts(project_dir: str | Path, *, subdir: str = "authored") -> list[str]:
-    """authored/ 下尚未通过校验的草稿文件名（无记录也算未验证）。"""
-    out_dir = Path(project_dir) / subdir
-    if not out_dir.is_dir():
-        return []
-    state = _read_state(out_dir / AUTHORING_STATE_FILE)
-    names: list[str] = []
-    for p in sorted(out_dir.iterdir()):
-        if not p.is_file() or not p.name.endswith((".tc.yaml", ".tc")):
-            continue
-        rec = state.get(p.name)
-        if not isinstance(rec, dict) or not rec.get("allow_upload"):
-            names.append(p.name)
-    return names
+    return [rel.removeprefix(subdir + "/") for rel in pending_drafts(project_dir, subdir=subdir)]
+
+
+@dataclass(frozen=True)
+class ReleaseApproval:
+    actor: str
+    approved_at: str
+    digests: dict[str, str]
 
 
 def project_upload_blocked_reason(

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 
 def _isolate_mc_keyring(monkeypatch):
     """测试只走 settings.json / DPAPI|Fernet，避免本机 keyring 污染。"""
@@ -142,7 +144,7 @@ def test_dpapi_roundtrip_on_windows():
     import sys
 
     if sys.platform != "win32":
-        return
+        pytest.skip("DPAPI is available on Windows")
     from autopilot.runtime import settings
 
     blob = settings._dpapi_protect(b"hello-dpapi")
@@ -213,10 +215,8 @@ def test_submit_dialog_requires_parallel_for_multi_udid(_qtbot=None):
     """无 Qt display 时跳过；有显示时校验多设备必须并行。"""
     if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    try:
-        from PyQt6.QtWidgets import QApplication
-    except ImportError:
-        return
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
     _ = QApplication.instance() or QApplication([])
     from autopilot.ui.widgets.mgmt_submit_job_dialog import MgmtSubmitJobDialog
 

@@ -1,5 +1,7 @@
 """阶段12.2 运行选中步骤 + 失败策略可切换回归（离屏 GUI）。"""
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -38,51 +40,40 @@ def _drain(win):
             break
 
 
-def test_fault_toggle() -> bool:
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            win = _win(tmp)
-            win.cmb_fault.setCurrentIndex(1)        # 失败即停
-            stop_ok = win._fault_strategy is FaultStrategy.STOP
-            win.cmb_fault.setCurrentIndex(0)        # 失败继续
-            cont_ok = win._fault_strategy is FaultStrategy.CONTINUE
-            win.close()
-        ok = stop_ok and cont_ok
-    except ImportError as e:
-        print("失败策略切换: ⏭ 跳过(", e, ")")
-        return True
+def test_fault_toggle() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        win = _win(tmp)
+        win.cmb_fault.setCurrentIndex(1)        # 失败即停
+        stop_ok = win._fault_strategy is FaultStrategy.STOP
+        win.cmb_fault.setCurrentIndex(0)        # 失败继续
+        cont_ok = win._fault_strategy is FaultStrategy.CONTINUE
+        win.close()
+    ok = stop_ok and cont_ok
     print("失败策略切换:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_run_selected() -> bool:
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            win = _win(tmp)
-            win.new_case()
-            ed = win.case_editor
-            ed.insert_step("log", win.catalog.get("log"))
-            ed.insert_step("log", win.catalog.get("log"))
-            # 选中第 2 个步骤并标记其消息，运行选中
-            ed.case.case.steps[1].params = [ParamValue("message", "only-me")]
-            ed.selectRow(1)
-            win.run_selected_step()
-            ran = win._worker is not None
-            _drain(win)
-            ok = ran and win._worker is None and "通过率" in win.statusBar().currentMessage()
-            win.close()
-    except ImportError as e:
-        import traceback; traceback.print_exc()
-        print("运行选中步骤: ⏭ 跳过(", e, ")")
-        return True
+def test_run_selected() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        win = _win(tmp)
+        win.new_case()
+        ed = win.case_editor
+        ed.insert_step("log", win.catalog.get("log"))
+        ed.insert_step("log", win.catalog.get("log"))
+        # 选中第 2 个步骤并标记其消息，运行选中
+        ed.case.case.steps[1].params = [ParamValue("message", "only-me")]
+        ed.selectRow(1)
+        win.run_selected_step()
+        ran = win._worker is not None
+        _drain(win)
+        ok = ran and win._worker is None and "通过率" in win.statusBar().currentMessage()
+        win.close()
     print("运行选中步骤:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_fault_toggle(), test_run_selected()])
-    print("\n总结:", "✅ 运行选中/策略切换全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from PyQt6.QtGui import QImage
 
 from .base import ScreenSource
 from . import _scrcpy_core as core
+from .mirror_dependencies import load_mirror_module, MirrorSetupError
 
 # scrcpy-server 资源目录（与 re_adb/re_go_ios 同处仓库根 resources/，按需放置）
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -25,7 +26,7 @@ def _server_binary():
     if _SERVER_DIR.exists():
         for name in ("scrcpy-server", "scrcpy-server.jar"):
             p = _SERVER_DIR / name
-            if p.exists():
+            if p.is_file():
                 return p
     return None
 
@@ -38,9 +39,19 @@ class ScrcpyScreenSource(ScreenSource):
         self._core = None
 
     @staticmethod
-    def available() -> bool:
-        """需 PyAV + adbutils + scrcpy-server 资源同时具备。"""
-        return core.deps_ok() and _server_binary() is not None
+    def unavailable_reason() -> str:
+        for name in ("av", "adbutils"):
+            try:
+                load_mirror_module(name)
+            except MirrorSetupError as exc:
+                return str(exc)
+        if _server_binary() is None:
+            return f"缺少 scrcpy-server。请将项目配套的服务端 {core.SERVER_VERSION} 恢复到 resources/re_scrcpy/"
+        return ""
+
+    @classmethod
+    def available(cls) -> bool:
+        return not cls.unavailable_reason()
 
     def _ensure_core(self):
         """构造 ScrcpyCore（仅对象、无 I/O）。在启动线程前调用，使 control_sink() 立即可用，
@@ -61,9 +72,7 @@ class ScrcpyScreenSource(ScreenSource):
         c = self._ensure_core()
         if c is None:
             # noinspection PyUnresolvedReferences
-            self.failed.emit(
-                "scrcpy 源不可用：需安装可选依赖 av(PyAV)+adbutils 且在 resources/re_scrcpy/ "
-                "放置 scrcpy-server。已自动回退 MJPEG/轮询。")
+            self.failed.emit(self.unavailable_reason() or "scrcpy 采集源不可用")
             return
         # noinspection PyBroadException
         try:
@@ -74,7 +83,7 @@ class ScrcpyScreenSource(ScreenSource):
                 self.msleep(50)
         except Exception as e:  # noqa: BLE001
             # noinspection PyUnresolvedReferences
-            self.failed.emit(f"scrcpy 启动失败：{e}；已回退。")
+            self._emit_error(f"scrcpy 启动失败：{e}")
         finally:
             # noinspection PyBroadException
             try:
@@ -91,10 +100,16 @@ class ScrcpyScreenSource(ScreenSource):
 
     def _emit_frame(self, rgb: bytes, w: int, h: int, stride: int) -> None:
         img = QImage(rgb, w, h, stride, QImage.Format.Format_RGB888).copy()
-        # noinspection PyUnresolvedReferences
-        self.frame.emit(img)
+        self.publish_frame(img)
 
     def _emit_error(self, msg: str) -> None:
+        lower = msg.lower()
+        if "unauthorized" in lower:
+            msg = f"ADB 未获设备授权。请解锁手机，确认「允许 USB 调试」后重新开始镜像。\n{msg}"
+        elif "device offline" in lower:
+            msg = f"ADB 设备已离线。请重新连接 USB，待设备上线后开始镜像。\n{msg}"
+        elif "no permissions" in lower:
+            msg = f"当前用户没有 USB 设备访问权限。请检查主机的 USB 权限规则后重新连接。\n{msg}"
         # noinspection PyUnresolvedReferences
         self.failed.emit(msg)
 

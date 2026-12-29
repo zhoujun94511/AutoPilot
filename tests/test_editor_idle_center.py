@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 
 import pytest
-from PyQt6.QtWidgets import QInputDialog
+from PyQt6.QtWidgets import QInputDialog, QMessageBox
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -80,6 +80,9 @@ def test_close_last_tab_keeps_empty_workspace_when_project_open(qtapp, tmp_path)
 def test_untitled_case_without_project_returns_to_welcome(qtapp, monkeypatch):
     monkeypatch.setattr(
         QInputDialog, "getItem", staticmethod(lambda *a, **k: ("通用", True))
+    )
+    monkeypatch.setattr(
+        QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.StandardButton.Discard)
     )
     win = _win("")
     try:

@@ -223,25 +223,29 @@ def test_admin_runner_start_without_project_issues_org_scope(
 def test_operator_runner_start_without_project_uses_preissued_token(
     qt_app, monkeypatch, isolated_settings
 ):
-    calls = {"issue": 0}
+    calls = {"issue": 0, "register": []}
 
     class _FakeClient:
+        def __init__(self, server, *, api_token):
+            assert server == "http://127.0.0.1:8000"
+            assert api_token == "preissued-token"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
         @staticmethod
         def register_runner(payload):
-            return payload
+            calls["register"].append(payload["runner_id"])
 
         @staticmethod
         def issue_scoped_runner_token(*_a, **_k):
             calls["issue"] += 1
             return {"api_token": "nope"}
 
-        def close(self):
-            pass
-
-    monkeypatch.setattr(
-        "autopilot.mgmt.ensure_user_session",
-        lambda **_k: (_FakeClient(), "jwt"),
-    )
+    monkeypatch.setattr("autopilot.mgmt.MgmtClient", _FakeClient)
     monkeypatch.setattr(isolated_settings, "mc_server_url", lambda: "http://127.0.0.1:8000")
     monkeypatch.setattr(isolated_settings, "mc_project_id", lambda: "")
     monkeypatch.setattr(isolated_settings, "mc_org_id", lambda: "org-scope")
@@ -259,6 +263,7 @@ def test_operator_runner_start_without_project_uses_preissued_token(
     h = _RunnerHost()
     h.mgmt_start_local_runner()
     assert calls["issue"] == 0
+    assert calls["register"] == ["ide-op-1"]
     assert h._local_runner.started == [
         ("http://127.0.0.1:8000", "preissued-token", "ide-op-1")
     ]

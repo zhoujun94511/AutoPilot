@@ -1,5 +1,7 @@
 """阶段17 实时流组件（离线）：JPEG 切帧 + 工厂选源 + 轮询源产帧。"""
 
+import pytest
+
 import os
 import sys
 import time
@@ -18,16 +20,16 @@ from autopilot.inspector.stream import factory
 _APP = None
 
 
-def test_split_jpegs() -> bool:
+def test_split_jpegs() -> None:
     a = b"\xff\xd8AAA\xff\xd9"
     b = b"\xff\xd8BBBB\xff\xd9"
     frames, rem = split_jpegs(a + b + b"\xff\xd8CC")   # 两整帧 + 半帧
     ok = (frames == [a, b] and rem == b"\xff\xd8CC")
     print("MJPEG 切帧:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_factory_select() -> bool:
+def test_factory_select() -> None:
     from autopilot.inspector.stream.scrcpy_source import ScrcpyScreenSource
     orig = ScrcpyScreenSource.available
     try:
@@ -54,45 +56,40 @@ def test_factory_select() -> bool:
           and s6 == "avf" and s7 == "avf+polling-fallback")
     print("工厂选源策略:", "✅" if ok else "❌",
           (a_scrcpy, s1, s2, s3, s3b, s4, s6, s7))
-    return ok
+    assert ok
 
 
-def test_polling_source() -> bool:
-    try:
-        global _APP
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtGui import QImage
-        from PyQt6.QtCore import QByteArray, QBuffer
-        from autopilot.inspector.stream.polling_source import PollingScreenSource
-        _APP = QApplication.instance() or QApplication([])
-        img = QImage(4, 4, QImage.Format.Format_RGB32)
-        img.fill(0xFF0000)
-        ba = QByteArray()
-        buf = QBuffer(ba)
-        buf.open(QBuffer.OpenModeFlag.WriteOnly)
-        img.save(buf, "PNG")
-        # noinspection PyTypeChecker
-        png = bytes(ba)
-        got = []
-        src = PollingScreenSource(grab=lambda: png, fps=20)
-        # noinspection PyUnresolvedReferences
-        src.frame.connect(lambda im: got.append(im))
-        src.start()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and len(got) < 2:
-            _APP.processEvents()
-            time.sleep(0.05)
-        src.stop()
-        ok = len(got) >= 1 and not got[0].isNull()
-    except Exception as e:  # noqa: BLE001
-        import traceback; traceback.print_exc()
-        print("轮询源产帧: ⏭ 跳过(", e, ")")
-        return True
+def test_polling_source() -> None:
+    global _APP
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtGui import QImage
+    from PyQt6.QtCore import QByteArray, QBuffer
+    from autopilot.inspector.stream.polling_source import PollingScreenSource
+    _APP = QApplication.instance() or QApplication([])
+    img = QImage(4, 4, QImage.Format.Format_RGB32)
+    img.fill(0xFF0000)
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QBuffer.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG")
+    # noinspection PyTypeChecker
+    png = bytes(ba)
+    got = []
+    src = PollingScreenSource(grab=lambda: png, fps=20)
+    # noinspection PyUnresolvedReferences
+    src.frame.connect(lambda im: got.append(im))
+    src.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and len(got) < 2:
+        _APP.processEvents()
+        time.sleep(0.05)
+    src.stop()
+    ok = len(got) >= 1 and not got[0].isNull()
     print("轮询源产帧:", "✅" if ok else "❌", f"({len(got)} 帧)")
-    return ok
+    assert ok
 
 
-def test_scrcpy_packet_parser() -> bool:
+def test_scrcpy_packet_parser() -> None:
     """确定性校验 scrcpy 视频包解析（会话包更新分辨率 + 媒体包抽帧，无需真机）。"""
     import struct
     from autopilot.inspector.stream._scrcpy_core import (
@@ -124,14 +121,11 @@ def test_scrcpy_packet_parser() -> bool:
     bad = ScrcpyCore.consume_packets(bogus, owner)
     ok = ok and bad is None and len(bogus) == 0
     print("scrcpy 视频包解析:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_split_jpegs(), test_factory_select(),
-              test_polling_source(), test_scrcpy_packet_parser()])
-    print("\n总结:", "✅ 实时流组件全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

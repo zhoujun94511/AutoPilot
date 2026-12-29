@@ -18,6 +18,8 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
+from ..runtime import subproc
+
 DEFAULT_RUNNER_MODULE = "autopilot.runner"
 
 
@@ -40,6 +42,7 @@ class LocalRunnerProcess:
         self.runner_id: str = ""
         self.server: str = ""
         self._log_path: Optional[Path] = None
+        self._stop_path: Optional[Path] = None
         self._atexit_registered: bool = False
 
     @property
@@ -49,7 +52,7 @@ class LocalRunnerProcess:
             return False
         if proc.poll() is not None:
             # 进程已退出：清句柄，避免 Start 一直灰掉
-            self._proc = None
+            self._clear_finished_process()
             return False
         return True
 
@@ -119,6 +122,9 @@ class LocalRunnerProcess:
             pass
         log_f = open(self._log_path, "ab", buffering=0)
         kwargs: dict = {
+            # Keep the Python module importable from a source checkout without holding the
+            # currently opened project's directory as the long-running child's working dir.
+            "cwd": Path(__file__).resolve().parents[2],
             "stdout": log_f,
             "stderr": subprocess.STDOUT,
             "stdin": subprocess.DEVNULL,
@@ -134,6 +140,8 @@ class LocalRunnerProcess:
         env["MC_SERVER"] = url
         env["MC_API_TOKEN"] = tok
         env["MC_RUNNER_ID"] = rid
+        stop_path = log_dir / f"stop-{uuid.uuid4().hex}"
+        env["MC_RUNNER_STOP_FILE"] = str(stop_path)
         try:
             self._proc = subprocess.Popen(cmd, env=env, **kwargs)
         finally:
@@ -144,6 +152,7 @@ class LocalRunnerProcess:
                 pass
         self.runner_id = rid
         self.server = url
+        self._stop_path = stop_path
         import atexit
 
         if not getattr(self, "_atexit_registered", False):
@@ -151,42 +160,93 @@ class LocalRunnerProcess:
             atexit.register(self.stop)
         return rid
 
-    def stop(self, *, timeout: float = 5.0) -> bool:
-        """停止本机 Runner 及其子进程树；未在运行返回 False。"""
+    def _clear_finished_process(self) -> None:
+        self._proc = None
+        if self._stop_path is not None:
+            try:
+                self._stop_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._stop_path = None
+
+    def stop(self, *, timeout: float = 10.0) -> bool:
+        """请求停止领取和执行；等待超时后升级为 terminate/kill，防止关窗残留孤儿进程。"""
         proc = self._proc
         if proc is None:
             return False
         if proc.poll() is not None:
-            self._proc = None
-            return False
+            self._clear_finished_process()
+            return True
+        if self._stop_path is not None:
+            try:
+                self._stop_path.touch()
+            except OSError:
+                pass
         try:
-            if sys.platform == "win32":
-                proc.terminate()
-                try:
-                    proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                    proc.wait(timeout=2.0)
-            else:
-                import signal
+            proc.wait(timeout=timeout)
+            self._clear_finished_process()
+            return True
+        except subprocess.TimeoutExpired:
+            if timeout <= 0:
+                return False
+        # 协作停止超时且仍在运行：升级强制终止整个进程树（防止父进程退出后子进程泄漏）
+        pid = getattr(proc, "pid", None)
+        children = []
+        if isinstance(pid, int) and pid > 0:
+            # noinspection PyBroadException
+            try:
+                import psutil
 
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except OSError:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except OSError:
-                        proc.kill()
-                    proc.wait(timeout=2.0)
-        finally:
-            self._proc = None
+                children = psutil.Process(pid).children(recursive=True)
+            except Exception:
+                children = []
+        if proc.poll() is None and sys.platform == "win32" and isinstance(pid, int) and pid > 0:
+            # Windows 下先按进程树终止，避免父进程先退导致子进程成为孤儿
+            # noinspection PyBroadException
+            try:
+                subproc.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+            except Exception:
+                pass
+        for child in children:
+            # noinspection PyBroadException
+            try:
+                child.terminate()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            # noinspection PyBroadException
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            grace = min(1.5, max(0.2, float(timeout)))
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                pass
+        for child in children:
+            # noinspection PyBroadException
+            try:
+                if child.is_running():
+                    child.kill()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            # noinspection PyBroadException
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        self._clear_finished_process()
         return True

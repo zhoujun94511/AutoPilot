@@ -16,7 +16,7 @@ import logging
 import queue
 import threading
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal, QPointF, QTimer
 from PyQt6.QtGui import QPixmap, QBrush, QColor
@@ -27,6 +27,9 @@ from PyQt6.QtWidgets import (
 
 from ..actions import qicon
 from ..theme import icon_color
+
+if TYPE_CHECKING:
+    from ...inspector.stream.base import ScreenSource
 
 _DRAG_THRESH = 12.0     # 场景像素：超过判为滑动
 _LONG_PRESS_MS = 450    # 按住不放达此时长 → 长按
@@ -100,9 +103,11 @@ class _Dispatcher:
                 if self._on_error is not None:
                     self._on_error(str(e))
 
-    def stop(self) -> None:
+    def stop(self, *, blocking: bool = False) -> None:
         self._alive = False
         self._q.put(None)
+        if not blocking:
+            return
         t = self._t
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=2.0)
@@ -193,6 +198,7 @@ class MirrorPanel(QWidget):
     videoFirstFrame = pyqtSignal()   # 高帧画面首帧 → 启 WDA（ws-scrcpy 顺序）
     _controlErrorSig = pyqtSignal(str)
     _clipboardReadySig = pyqtSignal(str, str)
+    _retireSweepSig = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -201,8 +207,11 @@ class MirrorPanel(QWidget):
         self.before_start = None           # 主窗口注入：开始前(GUI 线程)确认真机；返回 False 则中止
         self.video_fallback = None   # (reason) -> bool；高帧画面失败时重试/回退 MJPEG，返回 True 则不整镜停止
         self._mobile_available = False
+        self._android_device_hint = ""
         self._platform = "android"
         self._source = None
+        self._retiring_lock = threading.Lock()
+        self._retiring_sources: set[ScreenSource] = set()
         self._control = None
         self._disp: Optional[_Dispatcher] = None
         self._pixmap_item = None
@@ -285,6 +294,10 @@ class MirrorPanel(QWidget):
         self._controlErrorSig.connect(self._apply_control_error)
         # noinspection PyUnresolvedReferences
         self._clipboardReadySig.connect(self._apply_clipboard_text)
+        # noinspection PyUnresolvedReferences
+        self._retireSweepSig.connect(
+            self._on_retiring_source_finished, Qt.ConnectionType.QueuedConnection
+        )
 
     def _sync_idle_label(self, *, stopped: bool = False) -> None:
         """非运行态状态栏：停止后勿残留「实时操作中」。"""
@@ -304,6 +317,9 @@ class MirrorPanel(QWidget):
     def platform_name(self) -> str:
         return self._platform
 
+    def source_needs_setup(self) -> bool:
+        return getattr(self._source, "setup_failed", False) is True
+
     def request_start(self) -> None:
         """程序化开始镜像（已连接设备枢纽等入口）；已在跑则忽略。"""
         if self.active():
@@ -320,7 +336,13 @@ class MirrorPanel(QWidget):
         """控制会话晚于画面就绪时注入（如高帧画面先开播、WDA 后建）。"""
         if control is None:
             return
+        self.lbl.setToolTip("")
         self._control = control
+        w, h = getattr(self, "_frame_size", (0, 0)) or (0, 0)
+        if w > 0 and h > 0:
+            setter = getattr(control, "set_portrait_size", None)
+            if callable(setter):
+                setter(w, h)
         self._wait_first_frame = False
         if self._disp is None:
             self._disp = _Dispatcher(on_error=self._on_control_error)
@@ -333,6 +355,20 @@ class MirrorPanel(QWidget):
                 and not getattr(self._last_frame, "isNull", lambda: True)()):
             self.view.set_hint(None)
 
+    def _connect_source(self, src) -> None:
+        if hasattr(src, "enable_frame_coalescing") and hasattr(src, "frameReady"):
+            src.enable_frame_coalescing(True)
+            # noinspection PyUnresolvedReferences
+            src.frameReady.connect(self._on_frame_ready)
+        else:
+            # noinspection PyUnresolvedReferences
+            src.frame.connect(self._on_frame)
+        # noinspection PyUnresolvedReferences
+        src.failed.connect(self._on_failed)
+        # noinspection PyUnresolvedReferences
+        if hasattr(src, "mode_changed"):
+            src.mode_changed.connect(self._on_stream_mode)
+
     def swap_video(self, platform: str, opts: dict, control=None) -> bool:
         """切换帧源（如高帧→MJPEG），不触发 sessionEnded、不关 WDA。"""
         from ...inspector.stream.factory import make_source, describe_source
@@ -341,27 +377,9 @@ class MirrorPanel(QWidget):
             return False
         old = self._source
         if old is not None:
-            # noinspection PyBroadException
-            try:
-                old.frame.disconnect(self._on_frame)
-                old.failed.disconnect(self._on_failed)
-                if hasattr(old, "mode_changed"):
-                    old.mode_changed.disconnect(self._on_stream_mode)
-            except Exception:
-                pass
-            # noinspection PyBroadException
-            try:
-                old.stop()
-            except Exception:
-                pass
+            self._retire_source(old, background=True)
         self._source = new_src
-        # noinspection PyUnresolvedReferences
-        new_src.frame.connect(self._on_frame)
-        # noinspection PyUnresolvedReferences
-        new_src.failed.connect(self._on_failed)
-        # noinspection PyUnresolvedReferences
-        if hasattr(new_src, "mode_changed"):
-            new_src.mode_changed.connect(self._on_stream_mode)
+        self._connect_source(new_src)
         new_src.start()
         self._stream_tag = _pretty_stream_tag(describe_source(platform, opts))
         if _defer_ios_control(platform, opts, control):
@@ -377,18 +395,23 @@ class MirrorPanel(QWidget):
         self._start_stale_watch()
         return True
 
+    def set_android_device_hint(self, hint: str) -> None:
+        self._android_device_hint = hint
+        if not self._mobile_available:
+            self.set_mobile_available(False)
+
     def set_mobile_available(self, available: bool, *, hint: str = "") -> None:
         """主窗口按设备监控同步：无真机时禁用「开始」并更新占位。"""
         self._mobile_available = available
         self.btn_live.setEnabled(available)
         self.btn_live.setToolTip(
-            "开始实时镜像并操作真机" if available else "未检测到真机，插入并授权后再试")
+            "开始实时镜像并操作真机" if available else self._android_device_hint or "未检测到真机，插入并授权后再试")
         if not available:
             if self.active():
                 self.stop()
             if not self.active():
                 self.view.set_hint(
-                    hint or "未检测到设备\n请插入并授权（USB 调试 / 信任此电脑）后点 ▶ 开始")
+                    self._android_device_hint or hint or "未检测到设备\n请插入并授权（USB 调试 / 信任此电脑）后点 ▶ 开始")
                 self._sync_idle_label()
         elif not self.active():
             self._sync_idle_label()
@@ -399,6 +422,7 @@ class MirrorPanel(QWidget):
 
     def _start(self) -> None:
         self._stopping = False
+        self.lbl.setToolTip("")
         if not self._mobile_available:
             self._fail_start("未检测到可用真机", hint=(
                 "未检测到设备\n请插入并授权（USB 调试 / 信任此电脑）后点 ▶ 开始"))
@@ -418,16 +442,14 @@ class MirrorPanel(QWidget):
         from ...inspector.stream.factory import make_source, describe_source
         src = make_source(self._platform, opts)
         if src is None:
-            self._fail_start("无可用帧源")
+            reason = "无可用帧源"
+            if self._platform == "android":
+                from ...inspector.stream.scrcpy_source import ScrcpyScreenSource
+                reason = ScrcpyScreenSource.unavailable_reason() or reason
+            self._fail_start(reason, hint=reason)
             return
         self._source = src
-        # noinspection PyUnresolvedReferences
-        src.frame.connect(self._on_frame)
-        # noinspection PyUnresolvedReferences
-        src.failed.connect(self._on_failed)
-        # noinspection PyUnresolvedReferences
-        if hasattr(src, "mode_changed"):
-            src.mode_changed.connect(self._on_stream_mode)
+        self._connect_source(src)
         src.start()
         if control is None and hasattr(src, "control_sink"):
             control = src.control_sink()
@@ -509,28 +531,132 @@ class MirrorPanel(QWidget):
     def _disconnect_source(self, src) -> None:
         if src is None:
             return
+        if hasattr(src, "enable_frame_coalescing"):
+            # noinspection PyBroadException
+            try:
+                src.enable_frame_coalescing(False)
+            except Exception:
+                pass
+        for sig_name, slot in (
+            ("frameReady", self._on_frame_ready),
+            ("frame", self._on_frame),
+            ("failed", self._on_failed),
+            ("mode_changed", self._on_stream_mode),
+        ):
+            sig = getattr(src, sig_name, None)
+            if sig is not None and hasattr(sig, "disconnect"):
+                # noinspection PyBroadException
+                try:
+                    sig.disconnect(slot)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _is_source_running(src) -> bool:
+        fn = getattr(src, "isRunning", None)
+        if not callable(fn):
+            return False
         # noinspection PyBroadException
         try:
-            src.frame.disconnect(self._on_frame)
-            src.failed.disconnect(self._on_failed)
-            if hasattr(src, "mode_changed"):
-                src.mode_changed.disconnect(self._on_stream_mode)
+            return fn() is True
         except Exception:
-            pass
+            return False
+
+    def _on_retiring_source_finished(self) -> None:
+        """在 GUI 线程队列回调中回收已退出的帧源 QThread 并安全 deleteLater。"""
+        sender = self.sender()
+        to_delete: list = []
+        with self._retiring_lock:
+            if (
+                sender is not None
+                and sender in self._retiring_sources
+                and not self._is_source_running(sender)
+            ):
+                self._retiring_sources.discard(sender)
+                to_delete.append(sender)
+            for s in list(self._retiring_sources):
+                if not self._is_source_running(s):
+                    self._retiring_sources.discard(s)
+                    to_delete.append(s)
+        for s in to_delete:
+            if hasattr(s, "deleteLater"):
+                # noinspection PyBroadException
+                try:
+                    s.deleteLater()
+                except Exception:
+                    pass
+
+    def _keep_until_finished(self, src) -> None:
+        """若 QThread 在 stop 超时后仍在运行，保持引用直至 finished，防止 GC 触发 qFatal。"""
+        if src is None or not self._is_source_running(src):
+            return
+        already_tracked = False
+        with self._retiring_lock:
+            if src in self._retiring_sources:
+                already_tracked = True
+            else:
+                self._retiring_sources.add(src)
+        if not already_tracked:
+            fin = getattr(src, "finished", None)
+            if fin is not None and hasattr(fin, "connect"):
+                # noinspection PyBroadException
+                try:
+                    fin.connect(
+                        self._on_retiring_source_finished,
+                        Qt.ConnectionType.QueuedConnection,
+                    )
+                except Exception:
+                    pass
+        if not self._is_source_running(src):
+            # noinspection PyUnresolvedReferences
+            self._retireSweepSig.emit()
+
+    def _retire_source(
+        self, src, *, background: bool = False, blocking: bool = False
+    ) -> None:
+        if src is None:
+            return
+        self._disconnect_source(src)
+        if not background:
+            # noinspection PyBroadException
+            try:
+                src.stop()
+            except Exception:
+                pass
+            if self._is_source_running(src):
+                self._keep_until_finished(src)
+            elif hasattr(src, "deleteLater"):
+                # noinspection PyBroadException
+                try:
+                    src.deleteLater()
+                except Exception:
+                    pass
+            return
+
+        # 后台 stop 期间主线程已清掉 self._source，必须先挂入 _retiring_sources 防 GC
+        self._keep_until_finished(src)
+
+        def _bg_stop(s=src) -> None:
+            # noinspection PyBroadException
+            try:
+                s.stop()
+            except Exception:
+                pass
+            if not self._is_source_running(s):
+                # noinspection PyUnresolvedReferences
+                self._retireSweepSig.emit()
+
+        stop_th = threading.Thread(target=_bg_stop, name="mirror-src-stop", daemon=True)
+        stop_th.start()
+        if blocking:
+            stop_th.join(timeout=2.5)
+            self._on_retiring_source_finished()
 
     def _on_first_frame_deadline(self) -> None:
         """首帧等待超时：交由上层重启采集/回退（不直接启 WDA）。"""
         if self._stopping or not self._wait_first_frame or self._got_real_frame:
             return
-        self.lbl.setText("画面首帧超时，正在重启采集…")
-        fb = self.video_fallback
-        if callable(fb):
-            # noinspection PyBroadException
-            try:
-                fb("画面首帧超时（采集源未推送可解码帧）")
-            except Exception:
-                pass
-        self._first_frame_timer.start(60000)
+        self._handle_stream_failure("画面首帧超时（采集源未推送可解码帧）")
 
     def _stop(self, *, blocking: bool = False) -> None:
         if self._stopping:
@@ -542,21 +668,10 @@ class MirrorPanel(QWidget):
         src = self._source
         self._source = None
         if src is not None:
-            self._disconnect_source(src)
             # 帧源 stop 可能 wait 数秒：常态放到后台避免卡住 GUI；关窗时等待释放 adb reverse/子进程
-            def _bg_stop(s=src) -> None:
-                # noinspection PyBroadException
-                try:
-                    s.stop()
-                except Exception:
-                    pass
-
-            stop_th = threading.Thread(target=_bg_stop, name="mirror-src-stop", daemon=True)
-            stop_th.start()
-            if blocking:
-                stop_th.join(timeout=2.5)
+            self._retire_source(src, background=True, blocking=blocking)
         if self._disp is not None:
-            self._disp.stop()
+            self._disp.stop(blocking=blocking)
             self._disp = None
         self._control = None
         self._wait_first_frame = False
@@ -631,6 +746,16 @@ class MirrorPanel(QWidget):
             self.lbl.setText(f"保存截图失败：{e}")
 
     # ---- 帧渲染 ----
+    def _on_frame_ready(self) -> None:
+        if self._stopping:
+            return
+        src = self._source
+        if src is None or not hasattr(src, "take_latest_frame"):
+            return
+        img = src.take_latest_frame()
+        if img is not None:
+            self._on_frame(img)
+
     def _on_frame(self, img) -> None:
         if self._stopping:
             return
@@ -641,6 +766,10 @@ class MirrorPanel(QWidget):
         self._last_frame_at = time.monotonic()
         size_changed = (pm.width(), pm.height()) != self._frame_size
         self._frame_size = (pm.width(), pm.height())
+        if size_changed and self._control is not None:
+            setter = getattr(self._control, "set_portrait_size", None)
+            if callable(setter):
+                setter(pm.width(), pm.height())
         self._got_real_frame = True
         if self._wait_first_frame and not self._first_frame_emitted:
             self._first_frame_emitted = True
@@ -664,6 +793,12 @@ class MirrorPanel(QWidget):
             self.view.set_hint(None)
 
     def _on_failed(self, msg: str) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._source:
+            return
+        self._handle_stream_failure(msg)
+
+    def _handle_stream_failure(self, msg: str) -> None:
         if self._stopping:
             return
         if self._fail_is_handoff():
@@ -673,13 +808,16 @@ class MirrorPanel(QWidget):
         if callable(fb):
             # noinspection PyBroadException
             try:
+                old = self._source
                 if fb(msg):
-                    self.lbl.setText("画面恢复中…")
+                    if self._source is old:
+                        self.lbl.setText(f"正在恢复画面 · {msg}")
                     return
             except Exception:
                 pass
-        self.lbl.setText(f"实时失败：{msg}")
         self._stop()
+        self.lbl.setText(f"镜像失败：{msg.splitlines()[0] if msg else '未取得画面'}")
+        self.view.set_hint(msg or "未取得画面，请重新开始镜像")
 
     def _on_stream_mode(self, mode: str) -> None:
         """MJPEG 断流切截图轮询时更新状态条。"""
@@ -709,7 +847,10 @@ class MirrorPanel(QWidget):
         y = min(max(pt.y(), 0), fh) if fh else pt.y()
         res = self._control.resolution() if self._control is not None else None
         if res and fw and fh and res[0] and res[1]:
-            return x * res[0] / fw, y * res[1] / fh
+            dw, dh = res[0], res[1]
+            if (fw > fh) != (dw > dh):
+                dw, dh = dh, dw
+            return x * dw / fw, y * dh / fh
         return x, y
 
     def _dispatch(self, fn) -> None:
@@ -727,55 +868,71 @@ class MirrorPanel(QWidget):
             self._lp_timer.start(_LONG_PRESS_MS)
 
     def _on_long_press(self) -> None:
-        if self._pressed and self._control is not None and self._press_pt is not None:
+        ctrl = self._control
+        if self._pressed and ctrl is not None and self._press_pt is not None:
             self._lp_fired = True
             x, y = self._to_device(self._press_pt)
-            self._dispatch(lambda: self._control.long_press(x, y))
+            self._dispatch(lambda c=ctrl, px=x, py=y: c.long_press(px, py))
 
     def _on_release(self, pt: QPointF) -> None:
         self._lp_timer.stop()
         self._pressed = False
         start = self._press_pt
-        if self._control is None or start is None or self._lp_fired:
+        ctrl = self._control
+        if ctrl is None or start is None or self._lp_fired:
             return
         dx, dy = pt.x() - start.x(), pt.y() - start.y()
         if (dx * dx + dy * dy) ** 0.5 < _DRAG_THRESH:
             x, y = self._to_device(start)
-            self._dispatch(lambda: self._control.tap(x, y))
+            self._dispatch(lambda c=ctrl, px=x, py=y: c.tap(px, py))
         else:
             x1, y1 = self._to_device(start)
             x2, y2 = self._to_device(pt)
-            self._dispatch(lambda: self._control.swipe(x1, y1, x2, y2, 200))
+            self._dispatch(
+                lambda c=ctrl, a=x1, b=y1, ex=x2, ey=y2: c.swipe(a, b, ex, ey, 200)
+            )
 
     def _on_double(self, pt: QPointF) -> None:
         self._lp_timer.stop()
         self._lp_fired = True       # 抑制随后的 release 单击
-        if self._control is not None:
-            x, y = self._to_device(pt)
-            self._dispatch(lambda: self._control.double_tap(x, y))
-
-    def _on_scroll(self, pt: QPointF, dx: float, dy: float) -> None:
-        if self._control is None:
+        ctrl = self._control
+        if ctrl is None:
             return
         x, y = self._to_device(pt)
-        self._dispatch(lambda: self._control.scroll(x, y, dx, dy))
+        self._dispatch(lambda c=ctrl, px=x, py=y: c.double_tap(px, py))
+
+    def _on_scroll(self, pt: QPointF, dx: float, dy: float) -> None:
+        ctrl = self._control
+        if ctrl is None:
+            return
+        x, y = self._to_device(pt)
+        self._dispatch(lambda c=ctrl, px=x, py=y, sx=dx, sy=dy: c.scroll(px, py, sx, sy))
 
     def _key(self, name: str) -> None:
-        if self._control is not None:
-            self._dispatch(lambda: self._control.key(name))
+        ctrl = self._control
+        if ctrl is None:
+            return
+        self._dispatch(lambda c=ctrl, k=name: c.key(k))
 
     # ---- 剪贴板 ----
     def _send_clipboard(self) -> None:
-        if self._control is not None:
-            text = self.clip_edit.text()
-            self._dispatch(lambda: self._control.set_clipboard(text))
+        ctrl = self._control
+        if ctrl is None:
+            return
+        text = self.clip_edit.text()
+        self._dispatch(lambda c=ctrl, t=text: c.set_clipboard(t))
 
     def _read_clipboard(self) -> None:
-        if self._control is not None:
-            self._dispatch(self._do_read_clipboard)
+        ctrl = self._control
+        if ctrl is None:
+            return
+        self._dispatch(lambda c=ctrl: self._do_read_clipboard(c))
 
-    def _do_read_clipboard(self) -> None:
-        text = self._control.get_clipboard()
+    def _do_read_clipboard(self, ctrl=None) -> None:
+        c = ctrl if ctrl is not None else self._control
+        if c is None:
+            return
+        text = c.get_clipboard()
         # iOS 限制：仅 WDA 前台时可读剪贴板，镜像被测 App 时常返回空（非 bug）
         hint = ("（iOS 限制：仅 WDA 前台时可读剪贴板）"
                 if not text and self._platform == "ios" else "")
@@ -789,12 +946,15 @@ class MirrorPanel(QWidget):
 
     def _on_text_input(self, s: str) -> None:
         """输入法提交文本（中文等）→ 注入设备（Android 非 ASCII 走剪贴板粘贴，iOS 走 /wda/keys）。"""
-        if self._control is not None and s:
-            self._dispatch(lambda t=s: self._control.text(t))
+        ctrl = self._control
+        if ctrl is None or not s:
+            return
+        self._dispatch(lambda c=ctrl, t=s: c.text(t))
 
     # 键盘输入：可见字符→text；回车/退格/Esc→系统键
     def keyPressEvent(self, e) -> None:
-        if self._control is None:
+        ctrl = self._control
+        if ctrl is None:
             super().keyPressEvent(e)
             return
         key = e.key()
@@ -807,7 +967,7 @@ class MirrorPanel(QWidget):
         else:
             txt = e.text()
             if txt:
-                self._dispatch(lambda t=txt: self._control.text(t))
+                self._dispatch(lambda c=ctrl, t=txt: c.text(t))
             else:
                 super().keyPressEvent(e)
 

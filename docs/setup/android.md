@@ -30,27 +30,26 @@ adb devices            # 已在 PATH；或用解压后的 resources/runpath/.../
 
 ## 3. Appium Server + uiautomator2 driver
 
-Appium 需要 **Node.js**。
+在运行检视服务的电脑上安装 Appium 和 UiAutomator2。先核对现有版本与已安装驱动。本项目已在 Windows 用 Node.js 22.17.0、Appium 3.2.0、UiAutomator2 8.7.3 完成真机截图与控件树读取。
 
 ```bash
-# 1) 安装 Appium（Node ≥ 18）
-npm install -g appium
+# 查看当前环境
+node --version
+appium --version
+appium driver list --installed --json
 
-# 2) 安装 Android 驱动
-appium driver install uiautomator2
+# 上述版本组合的安装示例。已有 Appium 3.2.0 时只需安装缺少的驱动。
+# 新环境可先执行 npm install -g appium@3.2.0
+appium driver install uiautomator2@8.7.3
 
-# 3) 启动 server（默认 http://127.0.0.1:4723）
-#    Mac：Appium **服务进程**需 ANDROID_HOME（UiAutomator2 驱动读 SDK）
-export ANDROID_HOME="$HOME/Library/Android/sdk"   # macOS Android Studio 默认
-export ANDROID_SDK_ROOT="$ANDROID_HOME"
-appium
+# 安装完成后重启提供检视的服务，加载新驱动
+appium -a 127.0.0.1 -p 4723
 
-# 4) 环境体检（可选）
-npm install -g @appium/doctor && appium driver doctor uiautomator2
+# 检查驱动依赖
+appium driver doctor uiautomator2
 ```
 
-> Appium 还需要 **JDK 17+**（设 `JAVA_HOME`）。一键确认 JDK/Node/Appium/驱动/服务是否齐：
-> `.venv/Scripts/python.exe tools/preflight.py`（[5] 段），缺驱动可 `tools/preflight.py --install-drivers`。
+Appium 服务进程需要能读取 `JAVA_HOME` 和 `ANDROID_HOME`。macOS 的 Android Studio 默认 SDK 路径是 `$HOME/Library/Android/sdk`。Windows 可运行 `.venv/Scripts/python.exe tools/preflight.py` 检查环境，或加上 `--install-drivers --uiautomator2-version 8.7.3` 为上述版本组合安装驱动。使用不同 Appium 或 Node.js 版本时，先核对驱动包声明的兼容范围。
 
 ### 3.1 「设备侧 apk」≠「宿主侧驱动」（别混淆）
 
@@ -61,7 +60,7 @@ uiautomator2 在两层各有一份东西，**不能互相替代**：
 | **宿主侧** | `appium driver uiautomator2`（Node 驱动，跑在电脑上）         | `npm`/`appium driver install` |
 | **设备侧** | `io.appium.uiautomator2.server(.test)` 等 apk（跑在手机上） | 建会话时由上面那个驱动自动推到设备             |
 
-仓库里的 `resources/re_uiautomator/app-uiautomator*.apk` 是**设备侧** server 的副本（来自参考工程），**当前代码并不直接引用**——Android 走 Appium 时，宿主侧 uiautomator2 驱动会携带并安装它自己那份。所以即使 `resources/re_uiautomator` 在位，仍必须安装**宿主侧** `appium driver install uiautomator2`。
+仓库里的 `resources/re_uiautomator/app-uiautomator*.apk` 包名为 `com.github.uiautomator` 和 `com.github.uiautomator.test`。当前 IDE 检视使用电脑上已注册的 Appium 驱动，由它准备 `io.appium.uiautomator2.server` 系列设备端组件。
 
 AutoPilot 侧通过执行上下文传入 Appium server 与 caps（见 [`mobile/session.py`](../../autopilot/keywords/mobile/session.py)、[`mobile/driver.py`](../../autopilot/keywords/mobile/driver.py)）：
 - `__appium_server__`：server 地址（默认 `http://127.0.0.1:4723`）；

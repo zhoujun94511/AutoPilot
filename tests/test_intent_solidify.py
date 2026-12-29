@@ -7,7 +7,7 @@ from pathlib import Path
 # noinspection PyUnresolvedReferences
 import yaml
 
-from autopilot.intent.bindings import upsert_step_binding
+from autopilot.intent.bindings import intent_signature, upsert_step_binding
 from autopilot.intent.solidify import solidify_intent_step
 
 
@@ -98,6 +98,7 @@ def test_solidify_stable_by_streak(tmp_path: Path):
         keyword_id="web_element_click",
         params={"locator": "id::ok"},
         resolver="cache",
+        signature=intent_signature("click", "", "", "", "ui"),
     )
     for _ in range(3):
         note_step_run(tmp_path, lid, "s1", success=True, healed=False)

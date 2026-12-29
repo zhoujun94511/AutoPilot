@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
+from html import escape
 
 from PyQt6.QtCore import pyqtSignal, Qt, QUrl
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut, QDesktopServices
@@ -41,6 +42,8 @@ _MAX_PAUSE_BUFFER = 5000
 
 
 class Console(QWidget):
+    MAX_ROWS = 5000
+    _TRIM_BATCH = 500
     stepActivated = pyqtSignal(str)
 
     def __init__(self, parent=None) -> None:
@@ -178,8 +181,16 @@ class Console(QWidget):
         self.btn_pause.setText("继续" if paused else "暂停")
         if not paused:                  # 恢复 → 回放缓冲
             buf, self._buffer = self._buffer, []
-            for row in buf:
-                self._render_row(*row)
+            if not buf:
+                return
+            self.table.setUpdatesEnabled(False)
+            try:
+                for row in buf:
+                    self._render_row(*row, _scroll=False)
+            finally:
+                self.table.setUpdatesEnabled(True)
+            if self.chk_autoscroll.isChecked():
+                self.table.scrollToBottom()
 
     # ---- 行渲染（暂停时进缓冲）----
     def _emit_row(self, ts: str, level: str, status: str,
@@ -191,10 +202,31 @@ class Console(QWidget):
             return
         self._render_row(ts, level, status, keyword, comment, message)
 
+    def _trim_excess_rows(self) -> None:
+        max_rows = int(getattr(self, "MAX_ROWS", 5000) or 0)
+        if max_rows <= 0:
+            return
+        cur = self.table.rowCount()
+        if cur < max_rows:
+            return
+        batch = max(1, min(self._TRIM_BATCH, max(1, max_rows // 10)))
+        remove_n = min(cur, cur - max_rows + batch)
+        was_enabled = self.table.updatesEnabled()
+        if was_enabled:
+            self.table.setUpdatesEnabled(False)
+        try:
+            for _ in range(remove_n):
+                self.table.removeRow(0)
+        finally:
+            if was_enabled:
+                self.table.setUpdatesEnabled(True)
+
     def _render_row(self, ts: str, level: str, status: str,
-                    keyword: str, comment: str, message: str) -> None:
+                    keyword: str, comment: str, message: str,
+                    *, _scroll: bool = True) -> None:
         from ..theme import level_color, status_color
 
+        self._trim_excess_rows()
         r = self.table.rowCount()
         self.table.insertRow(r)
         cells = (ts, level, status, keyword, comment, message)
@@ -208,8 +240,10 @@ class Console(QWidget):
                 color = status_color(text, self._ui_theme)
                 if color:
                     it.setForeground(QColor(color))
+            if col == _COL_MESSAGE and level in ("ERROR", "WARNING") and text:
+                it.setToolTip("<qt>" + escape(text).replace("\n", "<br>") + "</qt>")
             self.table.setItem(r, col, it)
-        if self.chk_autoscroll.isChecked():
+        if _scroll and self.chk_autoscroll.isChecked():
             self.table.scrollToBottom()
         self._apply_row_filter(r)
 

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .base import ScreenSource
+from .mirror_dependencies import create_video_decoder, MirrorSetupError
 
 _log = logging.getLogger(__name__)
 
@@ -101,11 +102,15 @@ class AvfScreenSource(ScreenSource):
 
     def run(self) -> None:
         if not self._helper or not os.path.isfile(self._helper):
+            self.setup_failed = True
             self._fail("未找到 ios-avf-capture helper（tools/ios_avf_capture/build.sh 构建）")
             return
         # noinspection PyBroadException
         try:
             self._run_capture()
+        except MirrorSetupError as exc:
+            self.setup_failed = True
+            self._fail(str(exc))
         except Exception as e:  # noqa: BLE001
             if not self._stop:
                 self._fail(str(e))
@@ -113,11 +118,7 @@ class AvfScreenSource(ScreenSource):
             self._cleanup_proc()
 
     def _run_capture(self) -> None:
-        try:
-            # noinspection PyPackageRequirements
-            import av  # FFmpeg 绑定；macOS 上可用 VideoToolbox 硬解
-        except ImportError as e:  # pragma: no cover - 环境缺依赖
-            raise RuntimeError(f"缺少 PyAV，无法解码 H.264 视频流：{e}") from e
+        decoder = create_video_decoder("h264")
 
         args = [
             self._helper,
@@ -129,6 +130,7 @@ class AvfScreenSource(ScreenSource):
 
         log_path = _log_dir() / "avf-capture.log"
         self._log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+        log_start = os.fstat(self._log_file.fileno()).st_size
         # bufsize=0：裸流低延迟——read() 返回当前可用字节即喂解码器，不等凑满。
         self._proc = subprocess.Popen(
             args, stdout=subprocess.PIPE, stderr=self._log_file, bufsize=0,
@@ -139,10 +141,14 @@ class AvfScreenSource(ScreenSource):
         magic = self._read_exact(out, 4)
         if magic != _MAGIC:
             # helper 可能因权限/无设备而提前退出，读 stderr 尾部给出可诊断原因
-            raise RuntimeError(self._exit_reason(log_path) or "AVFoundation 采集未输出帧")
+            detail = self._exit_reason(log_path, log_start)
+            if "camera permission" in detail.lower():
+                raise MirrorSetupError(
+                    "AVFoundation 未获摄像头权限。请在 macOS「系统设置 → 隐私与安全性 → 摄像头」允许采集后重试"
+                )
+            raise RuntimeError(detail or "AVFoundation 采集未输出帧")
         _log.info("AVFoundation 采集已连接 helper=%s（H.264）", os.path.basename(self._helper))
 
-        decoder = av.CodecContext.create("h264", "r")
         got_frame = False
         _read_timeout = 5.0   # 避免管道无数据时 read 永久阻塞，导致无法 stop/重启
         while not self._stop:
@@ -179,11 +185,10 @@ class AvfScreenSource(ScreenSource):
                     if not got_frame:
                         got_frame = True
                         _log.info("AVFoundation 首帧 %sx%s", img.width(), img.height())
-                    # noinspection PyUnresolvedReferences
-                    self.frame.emit(img)
+                    self.publish_frame(img)
 
         if not self._stop:
-            msg = self._exit_reason(log_path) or (
+            msg = self._exit_reason(log_path, log_start) or (
                 "AVFoundation 采集中断（无首帧）" if not got_frame else "AVFoundation 采集中断")
             raise RuntimeError(msg)
 
@@ -217,10 +222,12 @@ class AvfScreenSource(ScreenSource):
         return bytes(buf)
 
     @staticmethod
-    def _exit_reason(log_path: Path) -> str:
+    def _exit_reason(log_path: Path, start: int) -> str:
         # noinspection PyBroadException
         try:
-            text = log_path.read_text(encoding="utf-8", errors="replace")
+            with log_path.open("rb") as log:
+                log.seek(start)
+                text = log.read().decode("utf-8", errors="replace")
             rows = [r for r in text.splitlines() if r.strip()]
             tail = rows[-6:] if rows else []
             for r in reversed(tail):
@@ -243,6 +250,8 @@ class AvfScreenSource(ScreenSource):
                     proc.kill()
                 except Exception:
                     pass
+        if proc is not None and proc.stdout is not None:
+            proc.stdout.close()
         if self._log_file is not None:
             # noinspection PyBroadException
             try:

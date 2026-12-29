@@ -4,6 +4,8 @@
 共享当前上下文；含相对路径解析、循环引用防护、文件缺失处理。
 """
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -61,7 +63,7 @@ def _write(tmp: str, name: str, content: str) -> str:
     return p
 
 
-def test_inline_execute() -> bool:
+def test_inline_execute() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         parent = _write(tmp, "parent.tc", _PARENT)
         _write(tmp, "child.tc", _CHILD)
@@ -71,10 +73,10 @@ def test_inline_execute() -> bool:
         ok = ("parent" in ctx.logs and "child-ran" in ctx.logs
               and ctx.get_var("greeted") == "ok" and res.passed)
     print("内嵌用例内联执行:", "✅" if ok else "❌", f"logs={ctx.logs}")
-    return ok
+    assert ok
 
 
-def test_cycle_guard() -> bool:
+def test_cycle_guard() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         a = _write(tmp, "a.tc", _A)
         _write(tmp, "b.tc", _B)
@@ -82,23 +84,21 @@ def test_cycle_guard() -> bool:
         res = ex.run_testcase(loader.load_testcase(a))
         ok = any(r.status == "SKIP" and "循环引用" in r.message for r in res.results)
     print("循环引用防护:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_missing_file() -> bool:
+def test_missing_file() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         parent = _write(tmp, "parent.tc", _PARENT)  # child.tc 不写 → 缺失
         ex = Executor(ExecutionContext(), FaultStrategy.CONTINUE)
         res = ex.run_testcase(loader.load_testcase(parent))
         ok = any(r.status == "FAIL" and "未找到" in r.message for r in res.results)
     print("内嵌文件缺失→FAIL:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_inline_execute(), test_cycle_guard(), test_missing_file()])
-    print("\n总结:", "✅ 内嵌用例引用执行全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "contracts" / "mgmt_client_ops.json"
 GENERATED = ROOT / "autopilot" / "mgmt" / "client_ops_generated.py"
@@ -46,8 +48,9 @@ def test_codegen_output_is_fresh():
 
 
 def test_live_client_covers_manifest_ops():
-    if not EXTRACT.is_file():
-        return
+    if not EXTRACT.parents[1].is_dir():
+        pytest.skip("Autopilot-Platform checkout is required to compare live operations")
+    assert EXTRACT.is_file(), f"Missing Platform extractor: {EXTRACT}"
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     proc = subprocess.run(
         [sys.executable, str(EXTRACT), "--client", str(CLIENT)],

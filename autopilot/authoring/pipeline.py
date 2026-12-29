@@ -132,7 +132,7 @@ def _plan_only(
     prompt = build_authoring_prompt(
         natural_language=mask_text(request.natural_language, secret_map),
         platform=platform,
-        elements_text=el_text,
+        elements_text=mask_text(el_text, secret_map),
         keyword_catalog=catalog,
         max_steps=max_steps,
         package_name=request.package_name,
@@ -147,10 +147,15 @@ def _plan_only(
         fallback_title=request.title or request.natural_language[:40],
     )
     if secret_map:
-        from .secrets import restore_step_params
-
         for s in draft.steps:
-            s.params = restore_step_params(s.params, secret_map)
+            if s.params:
+                s.params = {
+                    str(k): mask_text("" if v is None else str(v), secret_map)
+                    for k, v in s.params.items()
+                }
+            if s.comment:
+                s.comment = mask_text(s.comment, secret_map)
+        draft.secret_map = dict(secret_map)
     draft.mode = "plan_only"
     draft.raw_llm = str(data)
     return draft, capture_meta

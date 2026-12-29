@@ -1,5 +1,7 @@
 """iOS 镜像视频源策略（离线可测）：归一化 / 平台解析 / 严格回退开关 / AVF 边界。"""
 
+import pytest
+
 import os
 import sys
 
@@ -8,24 +10,24 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from autopilot.mobile import ios_mirror as im
 
 
-def test_mirror_source_normalize() -> bool:
+def test_mirror_source_normalize() -> None:
     ok = (im.normalize_mirror_source("") == im.MIRROR_AUTO
           and im.normalize_mirror_source("MJPEG") == im.MIRROR_MJPEG
           # 历史取值 "qvh" 兼容为 auto（Mac 走 AVFoundation）
           and im.normalize_mirror_source("qvh") == im.MIRROR_AUTO
           and im.normalize_mirror_source("bogus") == im.MIRROR_AUTO)
     print("镜像源归一化:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_auto_resolves_by_platform() -> bool:
+def test_auto_resolves_by_platform() -> None:
     win = im.resolve_mirror_source(im.MIRROR_AUTO, host="windows") == im.MIRROR_MJPEG
     mac = im.resolve_mirror_source(im.MIRROR_AUTO, host="mac") == im.MIRROR_AUTO
     print("auto 平台解析:", "✅" if win and mac else "❌", "win→mjpeg", "mac→auto")
-    return win and mac
+    assert win and mac
 
 
-def test_windows_auto_keeps_hevc_intent() -> bool:
+def test_windows_auto_keeps_hevc_intent() -> None:
     """Win/Linux 的 auto 解析后仍是 mjpeg，但 HEVC 判断必须看到原来的 auto。"""
     from unittest.mock import patch
 
@@ -47,10 +49,10 @@ def test_windows_auto_keeps_hevc_intent() -> bool:
         else:
             os.environ["IOS_MIRROR_SOURCE"] = old_source
     print("Windows auto 仍可走 HEVC:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_strict_fallback_gate() -> bool:
+def test_strict_fallback_gate() -> None:
     old = os.environ.pop("IOS_MIRROR_STRICT", None)
     try:
         os.environ["IOS_MIRROR_STRICT"] = "1"
@@ -64,10 +66,10 @@ def test_strict_fallback_gate() -> bool:
             os.environ["IOS_MIRROR_STRICT"] = old
         elif "IOS_MIRROR_STRICT" in os.environ:
             del os.environ["IOS_MIRROR_STRICT"]
-    return ok
+    assert ok
 
 
-def test_avf_mac_only_boundary() -> bool:
+def test_avf_mac_only_boundary() -> None:
     """AVFoundation 仅 Mac 可用；非 Mac 恒不可用（不依赖 helper 是否构建）。"""
     old = os.environ.pop("IOS_MIRROR_SOURCE", None)
     try:
@@ -80,7 +82,7 @@ def test_avf_mac_only_boundary() -> bool:
     ok = bool(win_block and wants_mac and wants_win)
     print("AVF Mac 边界:", "✅" if ok else "❌",
           f"(win_block={win_block}, wants_mac={wants_mac})")
-    return ok
+    assert ok
 
 
 class _SavedEnv:
@@ -103,7 +105,7 @@ class _SavedEnv:
                 os.environ[key] = previous
 
 
-def test_build_avf_opts_includes_udid_and_env() -> bool:
+def test_build_avf_opts_includes_udid_and_env() -> None:
     """build_avf_opts 与 _mirror_session / 断流重启共用，须含 UDID 与编码参数。"""
     from unittest.mock import patch
 
@@ -126,20 +128,11 @@ def test_build_avf_opts_includes_udid_and_env() -> bool:
         and grab_fn is not None
     )
     print("build_avf_opts:", "✅" if ok else "❌")
-    return ok is True
+    assert ok is True
 
 
 def main() -> int:
-    ok = all([
-        test_mirror_source_normalize(),
-        test_auto_resolves_by_platform(),
-        test_windows_auto_keeps_hevc_intent(),
-        test_strict_fallback_gate(),
-        test_avf_mac_only_boundary(),
-        test_build_avf_opts_includes_udid_and_env(),
-    ])
-    print("\n总结:", "✅ iOS 镜像模块全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

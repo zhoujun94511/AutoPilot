@@ -4,6 +4,8 @@
 以及离屏 GUI 下的编辑器流程（新建→插入步骤→改 id→保存→重载；用例里插入 StepVerbs）。
 """
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -24,7 +26,7 @@ from autopilot.model.testcase import Step, StepVerbs, ParamValue
 from autopilot.engine.keyword_store import discover_keywords
 
 
-def test_serializer_roundtrip() -> bool:
+def test_serializer_roundtrip() -> None:
     kd = KeywordDef(ks_id="login_verb", tag="WEB",
                     params=[LocalParam("user", default="admin"), LocalParam("pwd")])
     kd.steps = [Step("log", comment="打日志", params=[ParamValue("message", "${user}")]),
@@ -39,10 +41,10 @@ def test_serializer_roundtrip() -> bool:
           and kd2.steps[0].param("message") == "${user}")
     assert ok, "自定义关键字序列化后内容不一致"
     print("KeywordDef 序列化 round-trip:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_discovery() -> bool:
+def test_discovery() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         serializer.save_keyword(KeywordDef(ks_id="greet_verb"),
                                 os.path.join(tmp, "greet.ks.yaml"))
@@ -50,16 +52,12 @@ def test_discovery() -> bool:
     ok = store.get("greet_verb") is not None
     assert ok, "自定义关键字未被发现"
     print(".ks.yaml 被仓库发现:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_gui_flow() -> bool:
-    try:
-        from PyQt6.QtWidgets import QApplication
-        from autopilot.ui.main_window import MainWindow
-    except ImportError as e:  # 无 GUI 依赖时跳过；实际流程异常应当失败
-        print("GUI 编辑器流程: ⏭ 跳过(", e, ")")
-        return True
+def test_gui_flow() -> None:
+    from PyQt6.QtWidgets import QApplication
+    from autopilot.ui.main_window import MainWindow
     _app = QApplication.instance() or QApplication([])
     with tempfile.TemporaryDirectory() as tmp, patch.dict(
         os.environ, {"AUTOPILOT_CONFIG_DIR": os.path.join(tmp, "config")}
@@ -98,13 +96,11 @@ def test_gui_flow() -> bool:
     assert ok, f"库挂载={has_custom} 编辑保存={edit_ok} 插入调用={insert_ok}"
     print("GUI 编辑器流程:", "✅" if ok else "❌",
           f"(库挂载={has_custom} 编辑保存={edit_ok} 插入调用={insert_ok})")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_serializer_roundtrip(), test_discovery(), test_gui_flow()])
-    print("\n总结:", "✅ 自定义关键字编辑器全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

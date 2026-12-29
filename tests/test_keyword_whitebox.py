@@ -4,6 +4,8 @@
 而非仅"能跑"。期望值均由真机/离线实跑确认后固化（见会话核实记录）。
 """
 
+import pytest
+
 import os
 import sys
 import hashlib
@@ -52,7 +54,7 @@ _VERIFY_OK = [
 ]
 
 
-def test_pure_outputs() -> bool:
+def test_pure_outputs() -> None:
     ctx = ExecutionContext()
     bad = []
     for kid, kw, key, exp in _OUT_CASES:
@@ -67,10 +69,10 @@ def test_pure_outputs() -> bool:
     print(f"纯逻辑关键字输出({len(_OUT_CASES)}):", "✅" if ok else "❌")
     for b in bad:
         print("   ", b)
-    return ok
+    assert ok
 
 
-def test_verify_keywords() -> bool:
+def test_verify_keywords() -> None:
     """校验类：相等条件应通过(不抛)，不等条件应抛 —— 确认断言真的在判。"""
     ctx = ExecutionContext()
     bad = []
@@ -92,13 +94,11 @@ def test_verify_keywords() -> bool:
     print(f"校验类关键字({len(_VERIFY_OK)}正+2负):", "✅" if ok else "❌")
     for b in bad:
         print("   ", b)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_pure_outputs(), test_verify_keywords()])
-    print("\n总结:", "✅ 纯逻辑关键字白盒全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

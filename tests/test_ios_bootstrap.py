@@ -4,7 +4,16 @@
 """
 
 import os
+import socket
 import sys
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import call, Mock
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # noinspection PyBroadException
@@ -16,15 +25,15 @@ except Exception:
 from autopilot.mobile import ios_bootstrap as ib
 
 
-def test_resolve_binary() -> bool:
+def test_resolve_binary() -> None:
     # Windows 上内置 resources/re_go_ios/executable/win/ios.exe 应被定位到
     p = ib.resolve_go_ios()
     ok = ib.available() and p is not None and p.name.lower().startswith("ios")
     print("go-ios 二进制定位:", "✅" if ok else "❌", p)
-    return ok
+    assert ok
 
 
-def test_commands() -> bool:
+def test_commands() -> None:
     t = " ".join(ib.tunnel_cmd(28100))
     img = " ".join(ib.image_cmd())
     wda = " ".join(ib.runwda_cmd("com.x.WDA", udid="UDID1", env={"USE_PORT": 8100}))
@@ -38,10 +47,10 @@ def test_commands() -> bool:
           and uninst[1:3] == ["uninstall", "com.demo.ios"]
           and uninst[-1] == "--udid=UDID1")
     print("命令构造(tunnel/image/runwda/forward):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_caps() -> bool:
+def test_caps() -> None:
     caps = ib.build_ios_caps("UDID1", 8100, extra={"appium:bundleId": "com.app"})
     ok = (caps["platformName"] == "iOS"
           and caps["appium:automationName"] == "XCUITest"
@@ -51,127 +60,80 @@ def test_caps() -> bool:
           and "appium:usePreinstalledWDA" not in caps
           and caps["appium:bundleId"] == "com.app")
     print("Appium iOS caps 构造:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_managed_caps() -> bool:
+def test_managed_caps() -> None:
     # updatedWDABundleId 应去掉传入的 .xctrunner 后缀（Appium 自己补）
     c = ib.build_ios_caps_managed("UDID1", "com.x.WDA.test.xctrunner")
     ok = (c["appium:usePreinstalledWDA"] is True
           and c["appium:updatedWDABundleId"] == "com.x.WDA.test"
           and "tunneld" in " ".join(ib.tunneld_cmd()))
     print("managed caps + tunneld 命令:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_prep_offline() -> bool:
-    # 健壮编排器：离线只验证可实例化 + 端口工具 + reclaim 不抛
+def test_prep_offline(monkeypatch) -> None:
     prep = ib.IosDevicePrep("UDID1", "com.x.WDA", log=lambda _m: None)
-    free_ok = ib.is_port_listening(59999) is False   # 大概率空闲端口未监听
-    # noinspection PyBroadException
-    try:
-        prep.reclaim()                                # 无残留时应为无害空操作
-        reclaim_ok = True
-    except Exception:
-        reclaim_ok = False
-    ok = (prep.udid == "UDID1" and prep.wda_port == 8100 and free_ok and reclaim_ok)
-    print("健壮编排器(离线 sanity):", "✅" if ok else "❌")
-    return ok
+    probe = Mock(return_value=False)
+    kill_port = Mock()
+    kill_tunnel = Mock()
+    monkeypatch.setattr(ib, "is_port_listening", probe)
+    monkeypatch.setattr(ib, "kill_listeners", kill_port)
+    monkeypatch.setattr(ib, "kill_goios_tunnel_agents", kill_tunnel)
+    prep.reclaim()
+    assert prep.udid == "UDID1" and prep.wda_port == 8100
+    assert {args[0] for args, _ in probe.call_args_list} == {prep.info_port, 60105}
+    kill_port.assert_not_called()
+    kill_tunnel.assert_not_called()
 
 
-def test_wda_alive_gate() -> bool:
-    """wda_alive 是「真探活」：未监听→False；监听但 /status 非 200（陈旧转发）→False；
-    /status 返回 200→True。锁住「端口监听被误当 WDA 可达」的链路 bug。"""
-    import http.server
-    import threading
-
-    free_ok = ib.wda_alive(59999) is False          # 没人监听 → False
-
-    # 起一个「假转发」：端口在听，但 /status 不返回 200（模拟死 WDA 背后的残留转发）
-    # noinspection PyPep8Naming
-    class _Dead(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):                            # noqa: N802
-            self.send_response(500)
-            self.end_headers()
-
-        def log_message(self, *_a):                  # 静音
-            pass
-
-    # noinspection PyTypeChecker
-    dead = http.server.HTTPServer(("127.0.0.1", 0), _Dead)
-    threading.Thread(target=dead.serve_forever, daemon=True).start()
-    dead_port = dead.server_address[1]
-    stale_ok = ib.is_port_listening(dead_port) and ib.wda_alive(dead_port) is False
-    dead.shutdown()
-
-    # 起一个「真 WDA」：/status 返回 200
-    # noinspection PyPep8Naming
-    class _Wda(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):                            # noqa: N802
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b'{"value":{"ready":true}}')
-
-        def log_message(self, *_a):
-            pass
-
-    # noinspection PyTypeChecker
-    live = http.server.HTTPServer(("127.0.0.1", 0), _Wda)
-    threading.Thread(target=live.serve_forever, daemon=True).start()
-    live_ok = ib.wda_alive(live.server_address[1]) is True
-    live.shutdown()
-
-    ok = free_ok and stale_ok and live_ok
-    print("WDA 真探活(未监听/陈旧转发/真活):", "✅" if ok else "❌", (free_ok, stale_ok, live_ok))
-    return ok
-
-
-def test_mjpeg_alive_gate() -> bool:
-    """mjpeg_alive：须返回 multipart/jpeg 流，不能仅凭端口 LISTENING。"""
-    import http.server
-    import threading
-    from typing import Any, cast
-
-    free_ok = ib.mjpeg_alive(59998) is False
-
-    # noinspection PyPep8Naming
-    class _Dead(http.server.BaseHTTPRequestHandler):
+@contextmanager
+def _probe_endpoint(path, status, content_type, body):
+    class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
-            self.send_response(500)
+            if self.path != path:
+                self.send_error(404)
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
             self.end_headers()
+            self.wfile.write(body)
 
-        def log_message(self, *_a):
+        def log_message(self, *_args):
             pass
 
-    _Handler = cast(Any, _Dead)
-    dead = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=dead.serve_forever, daemon=True).start()
-    dead_port = dead.server_address[1]
-    stale_ok = ib.is_port_listening(dead_port) and ib.mjpeg_alive(dead_port) is False
-    dead.shutdown()
-
-    # noinspection PyPep8Naming
-    class _Mjpeg(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            self.send_response(200)
-            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-            self.end_headers()
-            self.wfile.write(b"\xff\xd8\xff")
-
-        def log_message(self, *_a):
-            pass
-
-    live = http.server.HTTPServer(("127.0.0.1", 0), cast(Any, _Mjpeg))
-    threading.Thread(target=live.serve_forever, daemon=True).start()
-    live_ok = ib.mjpeg_alive(live.server_address[1]) is True
-    live.shutdown()
-
-    ok = free_ok and stale_ok and live_ok
-    print("MJPEG 真探活(未监听/假监听/真流):", "✅" if ok else "❌")
-    return ok
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            worker.join()
 
 
-def test_wda_discovery() -> bool:
+def test_wda_alive_gate() -> None:
+    with socket.socket() as idle:
+        idle.bind(("127.0.0.1", 0))
+        assert not ib.wda_alive(idle.getsockname()[1])
+    with _probe_endpoint("/status", 500, "text/plain", b"") as port:
+        assert ib.is_port_listening(port) and not ib.wda_alive(port)
+    with _probe_endpoint("/status", 200, "application/json", b'{"value":{"ready":true}}') as port:
+        assert ib.wda_alive(port)
+
+
+def test_mjpeg_alive_gate() -> None:
+    with socket.socket() as idle:
+        idle.bind(("127.0.0.1", 0))
+        assert not ib.mjpeg_alive(idle.getsockname()[1])
+    with _probe_endpoint("/", 500, "text/plain", b"") as port:
+        assert ib.is_port_listening(port) and not ib.mjpeg_alive(port)
+    with _probe_endpoint("/", 200, "multipart/x-mixed-replace; boundary=frame", b"\xff\xd8\xff") as port:
+        assert ib.mjpeg_alive(port)
+
+
+def test_wda_discovery() -> None:
     """parse_wda_bundles：双后缀命中 / 无 WDA→空 / 多个全列（自动发现纯逻辑）。"""
     single = ib.parse_wda_bundles(
         "com.x.app A 1.0\n"
@@ -195,19 +157,57 @@ def test_wda_discovery() -> bool:
     raw_key = "com.team.WebDriverAgentRunner.foo.test.xctrunner"
     no_mutate = ib.wda_bundles_from_pmd3_json(json.dumps({raw_key: {}})) == [raw_key]
     print("WDA 自动发现解析(双后缀/无/多个/pmd3-JSON):", "✅" if ok and pmd3_ok and no_mutate else "❌")
-    return ok and pmd3_ok and no_mutate
+    assert ok and pmd3_ok and no_mutate
 
 
-def test_reclaim_stale_local_ios_prep() -> bool:
-    """启动回收：函数可调用且不抛（离线）。"""
-    tunnels, ports = ib.reclaim_stale_local_ios_prep(log=lambda _m: None)
-    ok = isinstance(tunnels, list) and isinstance(ports, list)
-    print("启动回收残留隧道/端口:", "✅" if ok else "❌")
-    return ok
+def test_reclaim_stale_local_ios_prep(monkeypatch) -> None:
+    kill_tunnel = Mock(return_value=[41])
+    kill_port = Mock(side_effect=[[42], [], [43], []])
+    monkeypatch.setattr(ib, "kill_goios_tunnel_agents", kill_tunnel)
+    monkeypatch.setattr(ib, "kill_listeners", kill_port)
+    tunnels, ports = ib.reclaim_stale_local_ios_prep(info_port=31001, wda_port=31002, mjpeg_port=31003)
+    kill_tunnel.assert_called_once_with(info_port=31001)
+    assert kill_port.call_args_list == [call(port, tool_only=True) for port in (31001, 31002, 31003, 60105)]
+    assert tunnels == [41] and ports == [42, 43]
 
 
-def test_preferred_ddi_restore_dirs() -> bool:
-    """DDI：按设备 ChipID/BoardId 匹配 BuildManifest，而非盲猜目录名。"""
+def test_reclaim_only_matching_tunnel_and_tool_listeners(monkeypatch) -> None:
+    commands = {
+        41: ["ios.exe", "tunnel", "start", "--tunnel-info-port=2810"],
+        42: ["pymobiledevice3", "usbmux", "forward"],
+        43: ["ios.exe", "tunnel", "start", "--tunnel-info-port", "28101"],
+        44: ["python", "unrelated_web_server.py"],
+        45: ["pymobiledevice3", "usbmux", "forward"],
+        46: ["runwda", "forward"],
+        47: ["ios.exe", "tunnel", "start", "--tunnel-info-port", "28102", "--udid", "2810"],
+    }
+    processes = {}
+    for pid, args in commands.items():
+        proc = Mock(info={"pid": pid, "name": args[0], "cmdline": args})
+        proc.cmdline.return_value = args
+        proc.name.return_value = args[0]
+        processes[pid] = proc
+    ports = [(42, 31002, "LISTEN"), (44, 31003, "LISTEN"),
+             (45, 31009, "LISTEN"), (46, 31003, "ESTABLISHED")]
+    connections = [SimpleNamespace(pid=pid, status=status, laddr=SimpleNamespace(port=port))
+                   for pid, port, status in ports]
+    fake_psutil = SimpleNamespace(
+        CONN_LISTEN="LISTEN", Process=processes.__getitem__,
+        process_iter=Mock(return_value=processes.values()), net_connections=Mock(return_value=connections),
+    )
+    monkeypatch.setitem(sys.modules, "psutil", fake_psutil)
+    monkeypatch.setattr(ib, "resolve_go_ios", lambda: Path("ios.exe"))
+    tunnels, listeners = ib.reclaim_stale_local_ios_prep(info_port=2810, wda_port=31002, mjpeg_port=31003)
+    assert tunnels == [41] and listeners == [42]
+    for pid in (41, 42):
+        processes[pid].kill.assert_called_once_with()
+    for pid in (43, 44, 45, 46, 47):
+        processes[pid].kill.assert_not_called()
+
+
+def test_preferred_ddi_restore_dirs(monkeypatch) -> None:
+    """DDI 按芯片和主板匹配，离线回退到本地列表。"""
+    monkeypatch.setattr(ib, "query_personalization_ids", lambda _serial: None)
     root = ib.DEVIMAGE_DIR
     dirs = ib.list_local_ddi_restore_dirs(root)
     names = [p.parent.name for p in dirs]
@@ -235,16 +235,11 @@ def test_preferred_ddi_restore_dirs() -> bool:
     ok = ok_order and ok_match and ok_cmd and ok_fallback and all(
         p.name == "Restore" for p in dirs)
     print("DDI 身份匹配 + mount 命令:", "✅" if ok else "❌", names[:3], "hit", hit)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_resolve_binary(), test_commands(), test_caps(),
-              test_prep_offline(), test_wda_alive_gate(), test_mjpeg_alive_gate(),
-              test_wda_discovery(), test_reclaim_stale_local_ios_prep(),
-              test_preferred_ddi_restore_dirs()])
-    print("\n总结:", "✅ iOS 工具链代码化全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

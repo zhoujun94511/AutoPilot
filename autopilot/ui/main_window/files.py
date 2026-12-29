@@ -7,12 +7,7 @@ from __future__ import annotations
 
 import copy
 import os
-import re
-import shutil
-import subprocess
 import sys
-import tempfile
-import uuid
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QUrl
@@ -31,8 +26,7 @@ from ...model import serializer
 from ...model import dataconfig as dataconfig_model
 from ...model.keyworddef import KeywordDef
 from ...model.mapfile import MapFile
-from ...model.testcase import Step, StepInnerCase, StepSet, StepVerbs, TestCase, TestSuite
-from ...model.testplan import TestPlan
+from ...model.testcase import Step, StepInnerCase, StepSet, StepVerbs, TestCase
 from ...engine.keyword_store import discover_keywords
 from ...metadata.case_platform_lint import lint_testcase
 from ..confirm import confirm
@@ -45,7 +39,8 @@ from ..platform_labels import (
 from ..widgets.project_tree import display_name
 from ..widgets.search_view import find_in_project, keyword_hint_from_line
 from ...runtime import settings
-from ...runtime.paths import to_native, validate_portable_name
+from ...runtime.paths import validate_portable_name
+from . import file_helpers
 
 
 # 仅供静态检查解析 self.* —— 运行时 Mixin 实际由 MainWindow 组合，这里"继承"只在类型检查时生效（运行时为 object，无循环依赖）。
@@ -287,13 +282,21 @@ class FilesMixin(_Base):
         self.reveal_path(path)
 
     # ---- 打开文件标签栏（多文件切换）----
-    def _doc_index(self, path: str) -> int:
+    def _doc_index(self, path: str, *, excluding: int = -1) -> int:
         if not path:
             return -1
-        npath = os.path.normcase(os.path.normpath(path))
+        npath = os.path.normcase(os.path.realpath(path))
         for i, d in enumerate(getattr(self, "_open_docs", [])):
-            if d["path"] and os.path.normcase(os.path.normpath(d["path"])) == npath:
+            other = d["path"]
+            if i == excluding or not other:
+                continue
+            if os.path.normcase(os.path.realpath(other)) == npath:
                 return i
+            try:
+                if os.path.samefile(path, other):
+                    return i
+            except OSError:
+                pass
         return -1
 
     def _select_tab(self, idx: int) -> None:
@@ -375,6 +378,7 @@ class FilesMixin(_Base):
         return True
 
     def _remove_doc(self, idx: int) -> None:
+        active = self._tab_bar.currentIndex()
         self._open_docs.pop(idx)
         self._switching_tab = True
         try:
@@ -382,7 +386,10 @@ class FilesMixin(_Base):
         finally:
             self._switching_tab = False
         if self._open_docs:
-            nxt = min(idx, len(self._open_docs) - 1)
+            if active < 0 or active == idx:
+                nxt = min(idx, len(self._open_docs) - 1)
+            else:
+                nxt = active - int(active > idx)
             self._select_tab(nxt)
             self._show_doc(self._open_docs[nxt])
         else:
@@ -397,6 +404,7 @@ class FilesMixin(_Base):
         doc["saved_model"] = copy.deepcopy(doc["model"])
         sp = getattr(doc["model"], "source_path", "") or ""
         if sp:
+            doc.pop("detached_draft", None)
             doc["path"] = sp
             doc["title"] = display_name(os.path.basename(sp))
             self._tab_bar.setTabText(idx, doc["title"])
@@ -422,14 +430,7 @@ class FilesMixin(_Base):
 
     @staticmethod
     def _read_line_snippet(path: str, line: int) -> str:
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                for ln, content in enumerate(fh, 1):
-                    if ln == line:
-                        return content.rstrip("\n")
-        except OSError:
-            pass
-        return ""
+        return file_helpers.read_line_snippet(path, line)
 
     def _goto_source_line(self, path: str, line: int) -> None:
         """搜索命中后：尽量在步骤编辑器选中对应行，否则在控制台展示源行。"""
@@ -523,16 +524,7 @@ class FilesMixin(_Base):
             return
         # noinspection PyBroadException
         try:
-            if sys.platform.startswith("win"):
-                if os.path.isdir(path):
-                    os.startfile(path)                                  # noqa: S606
-                else:
-                    subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", "-R" if os.path.isfile(path) else path, path])
-            else:
-                folder = path if os.path.isdir(path) else os.path.dirname(path)
-                subprocess.Popen(["xdg-open", folder])
+            file_helpers.reveal_path_in_os(path)
         except Exception as e:  # noqa: BLE001
             self.console.log(f"打开资源管理器失败：{e}", "文件", "ERROR")
 
@@ -682,6 +674,8 @@ class FilesMixin(_Base):
         """关闭当前工程：关全部标签，回到欢迎页（最近列表保留，下次启动不再自动恢复）。"""
         if not self._close_all_docs(confirm_unsaved=not discard_open):
             return
+        if self.project_dir:
+            self.stop_schedule()
         if hasattr(self, "mirror"):
             # noinspection PyBroadException
             try:
@@ -713,22 +707,22 @@ class FilesMixin(_Base):
     def save_current(self) -> bool:
         """保存当前中央编辑器内容（用例/对象库/自定义关键字）为新格式 YAML。"""
         cur = self.center.currentWidget()
+        idx = self._tab_bar.currentIndex()
+        if 0 <= idx < len(self._open_docs) and self._open_docs[idx].get("detached_draft"):
+            return self.save_as_dialog()
         if cur in (self.welcome, getattr(self, "empty_workspace", None)):
             self.console.log("没有可保存的内容", "文件", "WARNING")
             return False
         try:
-            if cur is self.map_editor:
-                self._save_map()
-            elif cur is self.keyword_editor:
-                self._save_keyword()
-            elif cur is self.dataconfig_editor:
-                self._save_dataconfig()
-            elif cur is self.suite_editor:
-                self._save_suite()
-            elif cur is self.testplan_editor:
-                self._save_testplan()
-            else:
-                self.save_current_case()
+            save = {
+                self.map_editor: self._save_map,
+                self.keyword_editor: self._save_keyword,
+                self.dataconfig_editor: self._save_dataconfig,
+                self.suite_editor: self._save_suite,
+                self.testplan_editor: self._save_testplan,
+            }.get(cur, self.save_current_case)
+            if not save():
+                return False
         except (OSError, TypeError, ValueError) as exc:
             self.console.log(f"保存失败：{exc}", "文件", "ERROR")
             QMessageBox.warning(self, "保存失败", str(exc))
@@ -736,123 +730,120 @@ class FilesMixin(_Base):
         self._resync_active_doc()   # 未命名→已保存：同步标签标题/路径
         return True
 
-    def _save_suite(self) -> None:
+    def _save_target_available(self, path: str, *, new_target: bool = False) -> bool:
+        if self._doc_index(path, excluding=self._tab_bar.currentIndex()) >= 0:
+            QMessageBox.warning(self, "保存", "目标文件已在另一个标签中打开。请先关闭该标签或选择另一个文件名。")
+            return False
+        if new_target and os.path.lexists(path):
+            QMessageBox.warning(self, "保存", "推导出的文件名已经存在。请使用另存为选择目标。")
+            return False
+        return True
+
+    def _save_suite(self) -> bool:
         ts = self.suite_editor.suite
         if ts is None:
             self.console.log("没有可保存的测试套", "文件", "WARNING")
-            return
+            return False
         path = ts.source_path or ""
-        if path.endswith((".ts.yaml", ".ts.yml")):
-            out = path
-        elif path.endswith(".ts"):
-            out = path + ".yaml"
-        else:
-            out = os.path.join(
-                self.project_dir or ".",
-                validate_portable_name(ts.name or "untitled") + ".ts.yaml",
-            )
+        out = file_helpers.resolve_save_path(
+            path, self.project_dir, ts.name or "untitled",
+            yaml_suffixes=(".ts.yaml", ".ts.yml"), legacy_suffix=".ts", target_suffix=".ts.yaml",
+        )
+        if not self._save_target_available(out, new_target=out != path):
+            return False
         serializer.save_testsuite(ts, out)
         ts.source_path = out
         self.console.log(f"已保存测试套：{out}", "文件")
+        return True
 
-    def _save_testplan(self) -> None:
+    def _save_testplan(self) -> bool:
         tp = self.testplan_editor.testplan
         if tp is None:
             self.console.log("没有可保存的测试计划", "文件", "WARNING")
-            return
+            return False
         path = tp.source_path or ""
-        if path.endswith((".tp.yaml", ".tp.yml")):
-            out = path
-        elif path.endswith(".tp"):
-            out = path + ".yaml"
-        else:
-            out = os.path.join(
-                self.project_dir or ".",
-                validate_portable_name(tp.name or "untitled") + ".tp.yaml",
-            )
+        out = file_helpers.resolve_save_path(
+            path, self.project_dir, tp.name or "untitled",
+            yaml_suffixes=(".tp.yaml", ".tp.yml"), legacy_suffix=".tp", target_suffix=".tp.yaml",
+        )
+        if not self._save_target_available(out, new_target=out != path):
+            return False
         serializer.save_testplan(tp, out)
         tp.source_path = out
         self.console.log(f"已保存测试计划：{out}", "文件")
+        return True
 
-    def _save_dataconfig(self) -> None:
+    def _save_dataconfig(self) -> bool:
         cfg = self.dataconfig_editor.dataconfig
         if cfg is None:
             self.console.log("没有可保存的数据配置", "文件", "WARNING")
-            return
+            return False
         path = cfg.source_path or os.path.join(self.project_dir or ".", "DataConfig.properties")
+        if not self._save_target_available(path, new_target=not cfg.source_path):
+            return False
         dataconfig_model.save(cfg, path)
         cfg.source_path = path
         self.console.log(f"已保存数据配置：{path}", "文件")
+        return True
 
-    def _save_keyword(self) -> None:
+    def _save_keyword(self) -> bool:
         kd = self.keyword_editor.keyworddef
         if kd is None:
             self.console.log("没有可保存的自定义关键字", "文件", "WARNING")
-            return
+            return False
         path = kd.source_path or ""
-        if path.endswith((".ks.yaml", ".ks.yml")):
-            out = path
-        elif path.endswith(".ks"):
-            out = path + ".yaml"
-        else:
-            base = (kd.ks_id or "untitled_verb")
-            out = os.path.join(
-                self.project_dir or ".",
-                validate_portable_name(base) + ".ks.yaml",
-            )
+        out = file_helpers.resolve_save_path(
+            path, self.project_dir, kd.ks_id or "untitled_verb",
+            yaml_suffixes=(".ks.yaml", ".ks.yml"), legacy_suffix=".ks", target_suffix=".ks.yaml",
+        )
+        if not self._save_target_available(out, new_target=out != path):
+            return False
         serializer.save_keyword(kd, out)
         kd.source_path = out
         self.console.log(f"已保存自定义关键字：{out}", "文件")
         self._refresh_custom_keywords()
+        return True
 
-    def save_current_case(self) -> None:
+    def save_current_case(self) -> bool:
         """保存当前用例为新格式 YAML。旧格式(.tc)另存为同名 .tc.yaml。"""
         tc = self.case_editor.case
         if tc is None:
             self.console.log("没有可保存的用例", "文件", "WARNING")
-            return
+            return False
         self._warn_case_platform_lint(tc)
         path = tc.source_path or ""
-        if path.endswith(".tc.yaml") or path.endswith(".tc.yml"):
-            out = path
-        elif path.endswith(".tc"):
-            out = path + ".yaml"  # login.tc → login.tc.yaml
-        else:
-            if path:
-                out = path + ".tc.yaml"
-            else:
-                out = os.path.join(
-                    self.project_dir or ".",
-                    validate_portable_name(tc.name or "untitled") + ".tc.yaml",
-                )
+        out = file_helpers.resolve_save_path(
+            path, self.project_dir, tc.name or "untitled",
+            yaml_suffixes=(".tc.yaml", ".tc.yml"), legacy_suffix=".tc",
+            target_suffix=".tc.yaml", append_if_other=True,
+        )
+        if not self._save_target_available(out, new_target=out != path):
+            return False
         serializer.save_testcase(tc, out)
         tc.source_path = out
         self.console.log(f"已保存用例：{out}", "文件")
         prompt = getattr(self, "mgmt_prompt_sync_after_save", None)
         if callable(prompt):
             prompt(tc)
+        return True
 
-    def _save_map(self) -> None:
+    def _save_map(self) -> bool:
         mf = self.map_editor.mapfile
         if mf is None:
             self.console.log("没有可保存的对象库", "文件", "WARNING")
-            return
+            return False
         path = mf.source_path or ""
-        if path.endswith(".map.yaml") or path.endswith(".map.yml"):
-            out = path
-        elif path.endswith(".map"):
-            out = path + ".yaml"
-        else:
-            if path:
-                out = path + ".map.yaml"
-            else:
-                out = os.path.join(
-                    self.project_dir or ".",
-                    validate_portable_name(mf.name or "untitled") + ".map.yaml",
-                )
+        out = file_helpers.resolve_save_path(
+            path, self.project_dir, mf.name or "untitled",
+            yaml_suffixes=(".map.yaml", ".map.yml"), legacy_suffix=".map",
+            target_suffix=".map.yaml", append_if_other=True,
+        )
+        if not self._save_target_available(out, new_target=out != path):
+            return False
         serializer.save_mapfile(mf, out)
         mf.source_path = out
         self.console.log(f"已保存对象库：{out}", "文件")
+        return True
 
     # ---- 文件/工程操作 ----
     def new_project_dialog(self) -> None:
@@ -886,19 +877,8 @@ class FilesMixin(_Base):
 
     @staticmethod
     def create_project(parent: str, name: str) -> str:
-        """建工程目录 + 自动骨架，返回工程路径（纯逻辑，供对话框与测试复用）。
-
-        自动建工程级共享的「数据配置」骨架 config/DataConfig.properties（空模板、内容不写死，
-        对标参考工具的新建工程行为）；用例/套件/对象库等业务内容仍由用户按需手动新建。"""
-        name = validate_portable_name(name)
-        path = os.path.join(parent, name)
-        os.makedirs(path, exist_ok=True)
-        cfg_dir = os.path.join(path, "config")
-        os.makedirs(cfg_dir, exist_ok=True)
-        cfg = os.path.join(cfg_dir, "DataConfig.properties")
-        if not os.path.exists(cfg):
-            dataconfig_model.save(dataconfig_model.DataConfig(source_path=cfg), cfg)   # 空数据配置，等用户填
-        return path
+        """建工程目录 + 自动骨架，返回工程路径（纯逻辑，供对话框与测试复用）。"""
+        return file_helpers.create_project(parent, name)
 
     def open_project_dialog(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "打开工程目录", self.project_dir or "")
@@ -912,6 +892,10 @@ class FilesMixin(_Base):
             return
         if not self._close_all_docs():
             return
+        previous = os.path.normcase(os.path.realpath(self.project_dir)) if self.project_dir else ""
+        selected = os.path.normcase(os.path.realpath(directory)) if directory else ""
+        if previous != selected:
+            self.stop_schedule()
         # 切工程：停镜像/检视会话，避免仍绑定旧设备
         if hasattr(self, "mirror"):
             # noinspection PyBroadException
@@ -1022,14 +1006,17 @@ class FilesMixin(_Base):
         try:
             base = validate_portable_name(os.path.basename(path))
             path = os.path.join(os.path.dirname(path), base)
-            if not path.lower().endswith(allowed_suffixes):
+            added_suffix = not path.lower().endswith(allowed_suffixes)
+            if added_suffix:
                 path += suffix
-                if os.path.lexists(path) and QMessageBox.question(
+            if not self._save_target_available(path):
+                return False
+            if added_suffix and os.path.lexists(path) and QMessageBox.question(
                     self, "覆盖文件", f"覆盖「{os.path.basename(path)}」？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                     QMessageBox.StandardButton.Cancel,
-                ) != QMessageBox.StandardButton.Yes:
-                    return False
+            ) != QMessageBox.StandardButton.Yes:
+                return False
             if cur is self.map_editor and self.map_editor.mapfile is not None:
                 serializer.save_mapfile(self.map_editor.mapfile, path)
                 self.map_editor.mapfile.source_path = path
@@ -1063,83 +1050,77 @@ class FilesMixin(_Base):
         self.console.log(f"已另存为：{path}", "文件")
         return True
 
+    def _allow_project_path_change(self, path: str) -> bool:
+        """Keep on-disk inputs stable until project I/O and report generation finish."""
+        execution = getattr(self, "_worker", None)
+        delivery = getattr(self, "_mgmt_http_worker", None)
+        active = (
+            (execution.project_dir if execution is not None else "", "本地执行或报告生成"),
+            (delivery.resource_path if delivery is not None else "", "管理台上传、导入或批跑准备"),
+        )
+        for path_in_use, operation in active:
+            if path_in_use and file_helpers.paths_overlap(path, path_in_use):
+                text = f"{operation}正在使用此路径。完成后可继续重命名或删除。"
+                self.console.log(text, "工程", "WARNING")
+                QMessageBox.information(self, "工程文件正在使用", text)
+                return False
+        return True
+
     def rename_dialog(self) -> None:
         path = self.project_tree.selected_path()
         if not path or not os.path.lexists(path):
             self.console.log("请先在工程树选中要重命名的文件或文件夹", "工程", "WARNING")
             return
+        if not self._allow_project_path_change(path):
+            return
         old_norm = os.path.normcase(os.path.normpath(path))
         project_norm = os.path.normcase(os.path.normpath(self.project_dir or ""))
-        renaming_project = bool(project_norm) and old_norm == project_norm
+        renaming_project = bool(self.project_dir) and old_norm == project_norm
+        is_directory = os.path.isdir(path)
         old = os.path.basename(path)
         stem = display_name(old)                 # 去后缀显示名
-        suffix = "" if os.path.isdir(path) else old[len(stem):]   # 原复合后缀(.tc.yaml/.properties…)
+        suffix = "" if is_directory else old[len(stem):]   # 原复合后缀(.tc.yaml/.properties…)
         new_name, ok = QInputDialog.getText(self, "重命名", "新名称：", text=stem)
         nn = (new_name or "").strip()
         if not ok or not nn:
             return
+        if not self._allow_project_path_change(path):
+            return
         if suffix and not nn.endswith(suffix):    # 用户没带后缀则自动补回，保留文件类型
             nn += suffix
+        detached_root = ""
+        previous_cwd = ""
         try:
-            if renaming_project:
-                # 若当前工作目录落在该工程内，先切到父目录以免阻塞重命名或留下失效 cwd
+            nn = validate_portable_name(nn)
+            if nn == old:
+                return
+            if is_directory:
+                cwd = os.getcwd()
+                cwd_real = os.path.normcase(os.path.realpath(cwd))
+                old_real = os.path.normcase(os.path.realpath(path))
+                if cwd_real == old_real or cwd_real.startswith(old_real.rstrip(os.sep) + os.sep):
+                    os.chdir(os.path.dirname(os.path.abspath(path)))
+                    previous_cwd = cwd
+            if self.project_dir and (renaming_project or (is_directory and sys.platform == "win32")):
+                detached_root = self.project_dir
+                self.project_tree.set_root("")
+            newp = self.rename_path(path, nn)
+        except (OSError, ValueError) as exc:
+            if detached_root:
+                self.project_tree.set_root(detached_root)
+            if previous_cwd and os.path.isdir(previous_cwd):
                 try:
-                    cwd_real = os.path.normcase(os.path.realpath(os.getcwd()))
-                    old_real = os.path.normcase(os.path.realpath(path))
-                    if cwd_real == old_real or cwd_real.startswith(old_real + os.sep):
-                        parent_dir = os.path.dirname(path)
-                        if parent_dir and os.path.isdir(parent_dir):
-                            os.chdir(parent_dir)
+                    os.chdir(previous_cwd)
                 except OSError:
                     pass
-                # 先卸载并销毁 QFileSystemModel 的旧根，释放 Windows/macOS/Linux 目录监视句柄。
-                self.project_tree.set_root("")
-                QApplication.processEvents()
-                import errno as _errno
-                import sys as _sys
-                import time as _time
-
-                newp = ""
-                for attempt in range(6):
-                    try:
-                        newp = self.rename_path(path, nn)
-                        break
-                    except OSError as rename_exc:
-                        busy_err = isinstance(rename_exc, PermissionError) or getattr(
-                            rename_exc, "errno", None
-                        ) in (_errno.EACCES, _errno.EPERM, _errno.EBUSY)
-                        if not busy_err or attempt >= 5:
-                            if busy_err:
-                                fm_name = (
-                                    "资源管理器"
-                                    if _sys.platform == "win32"
-                                    else ("访达（Finder）" if _sys.platform == "darwin" else "文件管理器")
-                                )
-                                detail_msg = f"{rename_exc.strerror or rename_exc}（请确认未在{fm_name}、终端或其他程序中占用该目录）"
-                                if _sys.platform == "win32":
-                                    raise type(rename_exc)(
-                                        rename_exc.errno,
-                                        detail_msg,
-                                        rename_exc.filename,
-                                        getattr(rename_exc, "winerror", None),
-                                        rename_exc.filename2,
-                                    ) from rename_exc
-                                raise type(rename_exc)(
-                                    rename_exc.errno,
-                                    detail_msg,
-                                    rename_exc.filename,
-                                ) from rename_exc
-                            raise
-                        _time.sleep(0.05)
-                        QApplication.processEvents()
-            else:
-                newp = self.rename_path(path, nn)
-        except (OSError, ValueError) as exc:
-            # 文件名冲突、非法名称或锁定文件必须留在 Qt 槽内处理，不能让异常终止 IDE。
-            if renaming_project and os.path.isdir(path):
-                self.project_tree.set_root(path)
-            self.console.log(f"重命名失败：{exc}", "工程", "ERROR")
-            QMessageBox.warning(self, "重命名失败", str(exc))
+            detail = str(exc)
+            winerror = getattr(exc, "winerror", None)
+            if winerror in (32, 33):
+                detail += "\nWindows 检测到该路径或其中的文件仍有进程占用。"
+            elif winerror == 5:
+                detail += "\n请检查源路径和目标所在目录的权限，以及是否有程序仍在使用该路径。"
+            self.console.log(f"重命名失败：{detail}", "工程", "ERROR")
+            QMessageBox.warning(self, "重命名失败", detail)
             return
 
         self._rename_open_paths(path, newp)   # 若正开着，同步标签/模型路径，别让保存写回旧名
@@ -1160,12 +1141,15 @@ class FilesMixin(_Base):
             updated = (
                 settings.rename_project_platform(path, newp),
                 settings.rename_mc_bound_project(path, newp),
+                settings.rename_mc_project_caches(path, newp),
                 settings.remember_project(newp),
             )
             if not all(updated):
                 failures[settings.config_dir()] = "工程设置未能保存"
             self._sync_sidebar_project()
             self._sync_window_title()
+        elif detached_root:
+            self.project_tree.set_root(detached_root)
         else:
             self.project_tree.refresh()
         self._rewrite_project_references(path, newp, failures)
@@ -1200,7 +1184,10 @@ class FilesMixin(_Base):
         if not path or not os.path.lexists(path):
             self.console.log("请先在工程树选中要删除的文件或文件夹", "工程", "WARNING")
             return
-        kind = "文件夹" if os.path.isdir(path) else "文件"
+        if not self._allow_project_path_change(path):
+            return
+        is_directory = os.path.isdir(path) and not os.path.islink(path)
+        kind = "文件夹" if is_directory else "文件"
         disp = display_name(os.path.basename(path))     # 去后缀显示(与工程树一致)，不暴露全路径
         deleting_project = bool(self.project_dir) and (
             os.path.normcase(os.path.normpath(path))
@@ -1212,11 +1199,34 @@ class FilesMixin(_Base):
         ):
             prompt += "\n打开文档中的未保存修改也将丢弃。"
         if confirm(self, "确认删除", prompt, danger=True):
+            if not self._allow_project_path_change(path):
+                return
+            detached = self.project_dir if is_directory else ""
+            previous_cwd = ""
             try:
+                if is_directory:
+                    cwd = os.getcwd()
+                    cwd_real = os.path.normcase(os.path.realpath(cwd))
+                    target_real = os.path.normcase(os.path.realpath(path))
+                    if cwd_real == target_real or cwd_real.startswith(target_real.rstrip(os.sep) + os.sep):
+                        os.chdir(os.path.dirname(os.path.abspath(path)))
+                        previous_cwd = cwd
+                if detached:
+                    self.project_tree.set_root("")
                 self.delete_path(path)
             except OSError as exc:
-                self.console.log(f"删除失败：{exc}", "工程", "ERROR")
-                QMessageBox.warning(self, "删除失败", str(exc))
+                if detached and os.path.isdir(detached):
+                    self.project_tree.set_root(detached)
+                if previous_cwd and os.path.isdir(previous_cwd):
+                    try:
+                        os.chdir(previous_cwd)
+                    except OSError:
+                        pass
+                if is_directory:
+                    self._repair_partial_delete(path)
+                detail = f"{exc}\n目录中已删除的内容不会自动恢复。" if is_directory else str(exc)
+                self.console.log(f"删除失败：{detail}", "工程", "ERROR")
+                QMessageBox.warning(self, "删除失败", detail)
                 return
             self.project_tree.drop_paths(path)
             self._close_open_under(path)     # 删掉的文件/目录若正开着，关掉其标签，别让编辑区残留
@@ -1225,11 +1235,19 @@ class FilesMixin(_Base):
                 # 面板继续指向已不存在的目录。
                 self.close_project(discard_open=True)
                 return
-            self.project_tree.refresh()
+            if detached:
+                self.project_tree.set_root(detached)
+            else:
+                self.project_tree.refresh()
             self._refresh_custom_keywords()  # 删的是 .ks 则从关键字库移除，避免残留失效条目
             self.console.log(f"已删除{kind}：{disp}", "工程")
 
-    def _close_open_under(self, path: str) -> None:
+    def _repair_partial_delete(self, path: str) -> None:
+        self._close_open_under(path, only_missing=True)
+        self.project_tree.prune_missing_checks()
+        self._refresh_custom_keywords()
+
+    def _close_open_under(self, path: str, *, only_missing: bool = False) -> None:
         """关闭「正是该路径 / 位于该被删目录下」的所有已打开标签。
 
         删文件/目录后调用：否则编辑区仍显示已不存在文件的内容（保存会重新落盘，形同"复活"）。
@@ -1243,6 +1261,16 @@ class FilesMixin(_Base):
                 continue
             n = os.path.normcase(os.path.normpath(dp))
             if n == norm or n.startswith(prefix):
+                if only_missing and os.path.lexists(dp):
+                    continue
+                doc = self._open_docs[idx]
+                if only_missing and doc["model"] != doc.get("saved_model"):
+                    # Preserve unsaved edits as a draft. A normal Save now asks for a path.
+                    doc["model"].source_path = ""
+                    doc["path"] = None
+                    doc["detached_draft"] = True
+                    self._tab_bar.setTabToolTip(idx, doc["title"])
+                    continue
                 self._remove_doc(idx)
 
     def _close_all_docs(self, *, confirm_unsaved: bool = True) -> bool:
@@ -1285,403 +1313,78 @@ class FilesMixin(_Base):
     @staticmethod
     def _rebased_path(path: str, old: str, new: str) -> str:
         """Map a path that was observed after a rename back to its old name."""
-        norm = os.path.normcase(os.path.normpath(path))
-        new_norm = os.path.normcase(os.path.normpath(new))
-        prefix = new_norm + os.sep
-        if norm == new_norm:
-            return old
-        if norm.startswith(prefix):
-            return os.path.join(old, os.path.relpath(path, new))
-        return path
+        return file_helpers.rebased_path(path, old, new)
 
     @staticmethod
     def _rebase_relative_ref(ref: str, old_base: str, new_base: str,
                              old: str, new: str) -> tuple[str, bool]:
         """Rewrite a relative project reference when its target was renamed."""
-        raw = str(ref or "").strip()
-        if not raw:
-            return ref, False
-        native = to_native(raw)
-        target = native if os.path.isabs(native) else os.path.join(old_base, native)
-        norm = os.path.normcase(os.path.normpath(target))
-        old_norm = os.path.normcase(os.path.normpath(old))
-        prefix = old_norm + os.sep
-        if norm != old_norm and not norm.startswith(prefix):
-            return ref, False
-        target_new = new if norm == old_norm else os.path.join(
-            new, os.path.relpath(target, old)
-        )
-        if os.path.isabs(native):
-            return target_new, True
-        return os.path.relpath(target_new, new_base).replace(os.sep, "/"), True
+        return file_helpers.rebase_relative_ref(ref, old_base, new_base, old, new)
 
     @classmethod
     def _rewrite_reference_nodes(cls, nodes, old_base: str, new_base: str,
                                  old: str, new: str) -> bool:
-        changed = False
-        for node in nodes or []:
-            if isinstance(node, StepInnerCase):
-                value, did_change = cls._rebase_relative_ref(
-                    node.relative_path, old_base, new_base, old, new)
-                if did_change:
-                    node.relative_path = value
-                    changed = True
-            children = getattr(node, "children", None)
-            if children:
-                changed = cls._rewrite_reference_nodes(
-                    children, old_base, new_base, old, new
-                ) or changed
-        return changed
+        return file_helpers.rewrite_reference_nodes(nodes, old_base, new_base, old, new)
 
     @staticmethod
     def _reference_files(root: str, suffixes: tuple[str, ...], failures: dict[str, str]):
-        if not root:
-            return
-        def on_error(error):
-            failures[str(error.filename or root)] = str(error)
-
-        for dirpath, dirnames, filenames in os.walk(root, onerror=on_error):
-            dirnames[:] = [name for name in dirnames if not name.startswith(".")]
-            for filename in filenames:
-                if filename.lower().endswith(suffixes):
-                    yield os.path.join(dirpath, filename)
+        return file_helpers.reference_files(root, suffixes, failures)
 
     @staticmethod
     def _save_rebased_model(model, path: str) -> None:
-        writers = {
-            TestCase: serializer.save_testcase, TestSuite: serializer.save_testsuite,
-            TestPlan: serializer.save_testplan, KeywordDef: serializer.save_keyword,
-        }
-        staged = ""
-        try:
-            with tempfile.NamedTemporaryFile(
-                dir=os.path.dirname(path), prefix=".autopilot-refs-", suffix=".yaml", delete=False,
-            ) as handle:
-                staged = handle.name
-            writers[type(model)](model, staged)
-            shutil.copymode(path, staged)
-            os.replace(staged, path)
-        finally:
-            if staged and os.path.exists(staged):
-                os.unlink(staged)
+        file_helpers.save_rebased_model(model, path)
 
     def _persist_rebased_models(self, root, yaml_suffixes, kinds, rewrite, failures) -> None:
-        # Rewrite the saved YAML and the editor buffer independently. The buffer can
-        # contain unrelated edits that the user has not chosen to save.
-        for path in self._reference_files(root, yaml_suffixes, failures):
-            try:
-                model = serializer.load(path)
-                if rewrite(model, path):
-                    self._save_rebased_model(model, path)
-            except (OSError, AttributeError, TypeError, ValueError, serializer.yaml.YAMLError) as exc:
-                failures[path] = str(exc)
-
-        for doc in self._open_docs:
-            if doc.get("kind") not in kinds:
-                continue
-            path = doc.get("path") or ""
-            rewrite(doc["model"], path)
-            baseline = doc.get("saved_model")
-            if baseline is not None and path and path not in failures:
-                rewrite(baseline, path)
+        file_helpers.persist_rebased_models(
+            root, yaml_suffixes, kinds, rewrite, self._open_docs, failures
+        )
 
     def _rewrite_project_references(
         self, old: str, new: str, failures: dict[str, str] | None = None,
     ) -> None:
         """持久化内嵌用例路径，同时保留旧工程的 XML 格式。"""
-        failures = {} if failures is None else failures
-        from ...runtime.legacy_references import rewrite_legacy_references
-
-        root = self.project_dir
-        if not root:
-            return
-        for path in self._reference_files(root, (".tc", ".ts", ".ks", ".tp"), failures):
-            try:
-                rewrite_legacy_references(path, root, old, new, self._rebase_relative_ref)
-            except (OSError, ValueError, TypeError) as exc:
-                failures[path] = str(exc)
-
-        def rewrite(model, doc_path: str) -> bool:
-            new_base = os.path.dirname(doc_path) if doc_path else root
-            old_base = os.path.dirname(self._rebased_path(doc_path, old, new)) if doc_path else root
-            shells = getattr(model, "shells", None)
-            if shells is None:
-                return self._rewrite_reference_nodes(
-                    getattr(model, "steps", []), old_base, new_base, old, new,
-                )
-            changed = False
-            for shell in shells:
-                changed = self._rewrite_reference_nodes(
-                    shell.steps, old_base, new_base, old, new,
-                ) or changed
-            return changed
-
-        suffixes = (".tc.yaml", ".tc.yml", ".ts.yaml", ".ts.yml", ".ks.yaml", ".ks.yml")
-        self._persist_rebased_models(root, suffixes, ("case", "suite", "keyword"), rewrite, failures)
+        file_helpers.rewrite_project_references(
+            self.project_dir, old, new, self._open_docs, failures
+        )
 
     def _rebase_testplan_refs(
         self, old: str, new: str, failures: dict[str, str] | None = None,
     ) -> None:
         """更新工程内测试计划对重命名资源的引用。"""
-        failures = {} if failures is None else failures
-        root = self.project_dir
-        if not root:
-            return
-        old_root = self._rebased_path(root, old, new)
-
-        def rewrite_path(value: str, *, allow_config: bool = False) -> str:
-            if not value:
-                return value
-            updated, matched = self._rebase_relative_ref(value, old_root, root, old, new)
-            native = to_native(value)
-            if not matched and allow_config and not os.path.isabs(native):
-                candidate = os.path.join("config", native)
-                updated, matched = self._rebase_relative_ref(candidate, old_root, root, old, new)
-            return updated if matched else value
-
-        def rewrite(plan, _path: str) -> bool:
-            members = [rewrite_path(member) for member in plan.members]
-            dataconfig = rewrite_path(plan.dataconfig, allow_config=True)
-            changed = members != plan.members or dataconfig != plan.dataconfig
-            if changed:
-                plan.members = members
-                plan.dataconfig = dataconfig
-            return changed
-
-        self._persist_rebased_models(root, (".tp.yaml", ".tp.yml"), ("testplan",), rewrite, failures)
+        file_helpers.rebase_testplan_refs(
+            self.project_dir, old, new, self._open_docs, failures
+        )
 
     def _rebase_map_refs(
         self, old: str, new: str, failures: dict[str, str] | None = None,
     ) -> None:
         """更新用例/测试套/自定义关键字中的 ``map::文件::元素`` 引用。"""
-        if os.path.isdir(new):
-            return
-
-        def stem(path: str) -> str:
-            name = os.path.basename(path)
-            map_name_lower = name.lower()
-            for suffix in (".map.yaml", ".map.yml", ".map"):
-                if map_name_lower.endswith(suffix):
-                    return name[: -len(suffix)]
-            return ""
-
-        old_stem, new_stem = stem(old), stem(new)
-        if not old_stem or not new_stem or old_stem == new_stem:
-            return
-        marker, replacement = f"map::{old_stem}::", f"map::{new_stem}::"
-
-        def rewrite_nodes(nodes) -> bool:
-            changed = False
-            for node in nodes or []:
-                for param in getattr(node, "params", []) or []:
-                    value = str(getattr(param, "value", "") or "")
-                    updated = value.replace(marker, replacement)
-                    if updated != value:
-                        param.value = updated
-                        changed = True
-                if rewrite_nodes(getattr(node, "children", []) or []):
-                    changed = True
-            return changed
-
-        def rewrite_model(model) -> bool:
-            if hasattr(model, "shells"):
-                changed = False
-                for shell in model.shells:
-                    changed = rewrite_nodes(shell.steps) or changed
-            else:
-                changed = rewrite_nodes(getattr(model, "steps", []) or [])
-            return changed
-
-        suffixes = (".tc.yaml", ".tc.yml", ".ts.yaml", ".ts.yml", ".ks.yaml", ".ks.yml")
-        self._persist_rebased_models(
-            self.project_dir, suffixes, ("case", "suite", "keyword"),
-            lambda model, _path: rewrite_model(model), {} if failures is None else failures,
+        file_helpers.rebase_map_refs(
+            self.project_dir, old, new, self._open_docs, failures
         )
 
     def _rebase_file_references(
         self, old: str, new: str, failures: dict[str, str] | None = None,
     ) -> None:
-        """更新工程内图片、应用包和数据池等实际文件路径引用。
-
-        这些值既可能是工程相对路径，也可能是用户在文件选择器中留下的
-        绝对路径；目录/文件重命名后两种形式都必须同步，否则运行时会在
-        编辑器里看起来正常、执行时却找不到文件。
-        """
-        root = self.project_dir or ""
-        if not root:
-            return
-        old_base, new_base = self._rebased_path(root, old, new), root
-
-        def rewrite_path(raw: str) -> tuple[str, bool]:
-            value = str(raw or "")
-            if not value.strip() or "${" in value or "COLUMN(" in value:
-                return raw, False
-            updated, changed = self._rebase_relative_ref(
-                value.strip(), old_base, new_base, old, new
-            )
-            if not changed:
-                return raw, False
-            left = value[:len(value) - len(value.lstrip())]
-            right = value[len(value.rstrip()):]
-            return left + updated + right, True
-
-        def rewrite_datapool(spec: str) -> tuple[str, bool]:
-            text = str(spec or "")
-            match = re.match(r"^(\s*DATATABLE\s*\()(.*)(\)\s*)$", text, re.IGNORECASE | re.DOTALL)
-            if match is None:
-                return spec, False
-            inner = match.group(2)
-            source, sep, private = inner.rpartition(",")
-            if not sep:
-                source = inner
-            if source.strip().upper() == "NONE":
-                return spec, False
-            source_new, changed = rewrite_path(source)
-            if not changed:
-                return spec, False
-            return match.group(1) + source_new + (sep + private if sep else "") + match.group(3), True
-
-        def rewrite_nodes(nodes) -> bool:
-            changed = False
-            for node in nodes or []:
-                if hasattr(node, "datapool"):
-                    value, did_change = rewrite_datapool(getattr(node, "datapool", ""))
-                    if did_change:
-                        node.datapool = value
-                        changed = True
-                for param in getattr(node, "params", []) or []:
-                    pid = str(getattr(param, "param_id", "") or "")
-                    value = str(getattr(param, "value", "") or "")
-                    if "picture::" in value and value.strip().startswith("picture::"):
-                        prefix, _, image = value.partition("picture::")
-                        image_new, did_change = rewrite_path(image)
-                        if did_change:
-                            param.value = prefix + "picture::" + image_new
-                            changed = True
-                    elif pid in {"appFile", "datapool_source_path"}:
-                        value_new, did_change = rewrite_path(value)
-                        if did_change:
-                            param.value = value_new
-                            changed = True
-                if rewrite_nodes(getattr(node, "children", []) or []):
-                    changed = True
-            return changed
-
-        def rewrite_model(model) -> bool:
-            if model is None:
-                return False
-            changed = False
-            if hasattr(model, "datapool"):
-                value, did_change = rewrite_datapool(getattr(model, "datapool", ""))
-                if did_change:
-                    model.datapool = value
-                    changed = True
-            shells = getattr(model, "shells", None)
-            if shells is not None:
-                for shell in shells:
-                    changed = rewrite_nodes(shell.steps) or changed
-            else:
-                changed = rewrite_nodes(getattr(model, "steps", []) or []) or changed
-            return changed
-
-        suffixes = (".tc.yaml", ".tc.yml", ".ts.yaml", ".ts.yml", ".ks.yaml", ".ks.yml")
-        self._persist_rebased_models(
-            root, suffixes, ("case", "suite", "keyword"),
-            lambda model, _path: rewrite_model(model), {} if failures is None else failures,
+        """更新工程内图片、应用包和数据池等实际文件路径引用。"""
+        file_helpers.rebase_file_references(
+            self.project_dir or "", old, new, self._open_docs, failures
         )
 
     # ---- 纯逻辑助手（无对话框，便于测试与复用）----
     @staticmethod
     def create_resource(kind: str, directory: str, name: str) -> str:
         """在 directory 下新建一个资源文件，返回其路径。kind: case/suite/map/dataconfig。"""
-        name = validate_portable_name(name)
-        os.makedirs(directory, exist_ok=True)
-
-        def allocate(filename: str) -> str:
-            candidate_path = os.path.join(directory, filename)
-            if os.path.lexists(candidate_path):
-                raise FileExistsError(f"目标资源已存在：{os.path.basename(candidate_path)}")
-            return candidate_path
-
-        if kind == "case":
-            path = allocate(name + ".tc.yaml")
-            serializer.save_testcase(TestCase(name=name, source_path=path), path)
-        elif kind == "suite":
-            path = allocate(name + ".ts.yaml")
-            serializer.save_testsuite(TestSuite(name=name, source_path=path), path)
-        elif kind == "map":
-            path = allocate(name + ".map.yaml")
-            serializer.save_mapfile(MapFile(name=name, source_path=path), path)
-        elif kind == "dataconfig":
-            path = allocate(name + ".properties")
-            dataconfig_model.save(dataconfig_model.DataConfig(source_path=path), path)
-        elif kind == "testplan":
-            path = allocate(name + ".tp.yaml")
-            serializer.save_testplan(TestPlan(name=name, source_path=path), path)
-        elif kind == "keyword":
-            path = allocate(name + ".ks.yaml")
-            serializer.save_keyword(KeywordDef(ks_id=name, source_path=path), path)
-        else:
-            raise ValueError(f"未知资源类型: {kind}")
-        return path
+        return file_helpers.create_resource(kind, directory, name)
 
     @staticmethod
     def create_folder(directory: str, name: str) -> str:
-        name = validate_portable_name(name)
-        path = os.path.join(directory, name)
-        if os.path.lexists(path):
-            raise FileExistsError(f"目标文件夹已存在：{name}")
-        os.makedirs(path)
-        return path
+        return file_helpers.create_folder(directory, name)
 
     @staticmethod
     def rename_path(path: str, new_name: str) -> str:
-        if not path or not os.path.lexists(path):
-            raise FileNotFoundError(path or "待重命名路径为空")
-        # Keep names portable across all three desktop targets.  ``basename``
-        # only knows the host separator, so validate both separators here.
-        new_name = validate_portable_name(new_name)
-        newp = os.path.join(os.path.dirname(path), new_name)
-        old_exact = os.path.normpath(os.path.abspath(path))
-        new_exact = os.path.normpath(os.path.abspath(newp))
-        if old_exact == new_exact:
-            return path
-        # Windows and common macOS volumes can be case-insensitive. A
-        # case-only rename therefore looks like a collision until the source
-        # is moved through a temporary sibling.
-        same_entry = False
-        if os.path.lexists(newp):
-            try:
-                same_entry = os.path.samefile(path, newp)
-            except (OSError, ValueError):
-                same_entry = False
-            if not same_entry:
-                raise FileExistsError(f"目标名称已存在：{new_name}")
-        if same_entry:
-            parent = os.path.dirname(path)
-            tmp = os.path.join(
-                parent,
-                f".{os.path.basename(path)}.autopilot-rename-{uuid.uuid4().hex}",
-            )
-            os.rename(path, tmp)
-            # noinspection PyBroadException
-            try:
-                os.rename(tmp, newp)
-            except Exception:
-                try:
-                    os.rename(tmp, path)
-                except OSError:
-                    pass
-                raise
-            return newp
-        os.rename(path, newp)
-        return newp
+        return file_helpers.rename_path(path, new_name)
 
     @staticmethod
     def delete_path(path: str) -> None:
-        if os.path.islink(path):
-            os.unlink(path)
-        elif os.path.isdir(path):
-            shutil.rmtree(path)
-        else:
-            os.remove(path)
+        file_helpers.delete_path(path)

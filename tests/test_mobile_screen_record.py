@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import base64
 import os
 import sys
@@ -33,7 +35,7 @@ def _mgr(platform: str = "android"):
     return m
 
 
-def test_ios_unavailable_when_no_goios() -> bool:
+def test_ios_unavailable_when_no_goios() -> None:
     ctx = ExecutionContext()
     ctx.set_var("__device_udid__", "00008140-0010000000000001")
     with (
@@ -46,17 +48,12 @@ def test_ios_unavailable_when_no_goios() -> bool:
             return_value=(False, "未找到 go-ios 二进制，iOS 屏幕录像关键字不可用"),
         ),
     ):
-        try:
+        with pytest.raises(KeywordError, match="go-ios") as error:
             start_screen_record(ctx)
-        except KeywordError as e:
-            ok = "不可用" in str(e) and "go-ios" in str(e)
-            print("iOS 资源不全门禁:", "✅" if ok else "❌", e)
-            return ok
-    print("iOS 资源不全门禁: ❌ 未抛错")
-    return False
+        assert "不可用" in str(error.value)
 
 
-def test_ios_start_stop_mocked() -> bool:
+def test_ios_start_stop_mocked() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         ctx = ExecutionContext()
         ctx.set_var("__project_path__", tmp)
@@ -98,10 +95,10 @@ def test_ios_start_stop_mocked() -> bool:
         path = out.get("rec") or ""
         ok = os.path.isfile(path) and open(path, "rb").read() == b"ios-fake-mp4"
         print("iOS start/stop mock:", "✅" if ok else "❌", path)
-        return ok
+        assert ok
 
 
-def test_stop_writes_evidence_mp4() -> bool:
+def test_stop_writes_evidence_mp4() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         ctx = ExecutionContext()
         ctx.set_var("__project_path__", tmp)
@@ -133,10 +130,10 @@ def test_stop_writes_evidence_mp4() -> bool:
             and open(path, "rb").read() == b"fake-mp4-bytes"
         )
         print("Android 落盘 evidence mp4:", "✅" if ok else "❌", path)
-        return ok
+        assert ok
 
 
-def test_start_passes_time_limit() -> bool:
+def test_start_passes_time_limit() -> None:
     ctx = ExecutionContext()
     drv = MagicMock()
     with (
@@ -150,10 +147,10 @@ def test_start_passes_time_limit() -> bool:
     kwargs = drv.start_recording_screen.call_args.kwargs
     ok = kwargs.get("timeLimit") == "60" and kwargs.get("bitRate") == "4000000"
     print("Android start 传参:", "✅" if ok else "❌", kwargs)
-    return ok
+    assert ok
 
 
-def test_probe_returns_tuple() -> bool:
+def test_probe_returns_tuple() -> None:
     ok_flag, reason = probe_ios_screen_record()
     ok = isinstance(ok_flag, bool) and isinstance(reason, str)
     print(
@@ -162,20 +159,11 @@ def test_probe_returns_tuple() -> bool:
         ok_flag,
         (reason[:80] if reason else ""),
     )
-    return ok
+    assert ok
 
 
 def main() -> int:
-    checks = [
-        test_ios_unavailable_when_no_goios(),
-        test_ios_start_stop_mocked(),
-        test_stop_writes_evidence_mp4(),
-        test_start_passes_time_limit(),
-        test_probe_returns_tuple(),
-    ]
-    ok = all(checks)
-    print("\n总结:", "✅ 屏幕录像全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

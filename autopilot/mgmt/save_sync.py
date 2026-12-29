@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -44,10 +45,19 @@ def _is_intent_step(node: "StepNode") -> bool:
         return False
     kid = str(node.keyword_id or "").strip()
     remark = str(node.remark or "")
-    return kid == "intent_act" or remark.startswith("intent:")
+    return (
+        kid == "intent_act"
+        and "|solidified:" not in remark
+        and not remark.startswith("solidified:")
+    )
 
 
-def _intent_from_step(step: "Step") -> dict[str, Any]:
+def _intent_from_step(
+    step: "Step",
+    *,
+    case_platform: str = "",
+    fallback_id: str = "s1",
+) -> dict[str, Any]:
     params = {p.param_id: (p.value or "") for p in step.params}
     sid = str(params.get("intent_id") or "").strip()
     if not sid:
@@ -55,39 +65,69 @@ def _intent_from_step(step: "Step") -> dict[str, Any]:
         if remark.startswith("intent:"):
             sid = remark.split("|", 1)[0].removeprefix("intent:").strip()
     if not sid:
-        sid = "s1"
+        sid = fallback_id
     channel = str(params.get("channel") or "").strip().lower()
-    platform_hint = "any"
-    if channel == "http":
-        platform_hint = "web"
-    elif channel == "ui":
-        platform_hint = "mobile"
+    raw_hint = str(params.get("platform_hint") or "").strip()
+    plat = str(case_platform or "").strip().lower()
+    if raw_hint:
+        platform_hint = raw_hint
+    elif plat in ("web", "android", "ios"):
+        platform_hint = plat
+    else:
+        platform_hint = ""
     text = str(params.get("text") or step.comment or "").strip()
-    return {
+    item: dict[str, Any] = {
         "id": sid,
         "action": str(params.get("action") or "custom").strip() or "custom",
         "target": str(params.get("target") or "").strip(),
         "value": str(params.get("value") or "").strip(),
-        "platform_hint": platform_hint,
+        **({"platform_hint": platform_hint} if platform_hint else {}),
+        **({"channel": channel} if channel in ("ui", "http", "auto") else {}),
+        **({"expected_result": params["expected_result"]} if params.get("expected_result") else {}),
         "text": text or sid,
     }
+    return item
 
 
 def extract_intent_steps_from_testcase(tc: "TestCase") -> list[dict[str, Any]]:
     """从用例 case shell 提取 intent_act 步骤，供 Platform PATCH。"""
     from ..model.testcase import Step, StepSet
 
-    out: list[dict[str, Any]] = []
+    raw_steps: list[Step] = []
+    case_platform = str(getattr(tc, "platform", "") or "").strip()
 
     def walk(nodes: list) -> None:
         for node in nodes or []:
             if isinstance(node, StepSet):
                 walk(node.children)
                 continue
-            if _is_intent_step(node) and isinstance(node, Step):
-                out.append(_intent_from_step(node))
+            if _is_intent_step(node) and isinstance(node, Step) and not any(p.param_id == "manual_expectation" and p.value for p in node.params):
+                raw_steps.append(node)
 
     walk(tc.case.steps)
+    used_ids: set[str] = set()
+    for step in raw_steps:
+        params = {p.param_id: (p.value or "") for p in step.params}
+        explicit_id = str(params.get("intent_id") or "").strip()
+        if not explicit_id:
+            remark = str(step.remark or "")
+            if remark.startswith("intent:"):
+                explicit_id = remark.split("|", 1)[0].removeprefix("intent:").strip()
+        if explicit_id:
+            used_ids.add(explicit_id)
+
+    out: list[dict[str, Any]] = []
+    seq = 1
+    for step in raw_steps:
+        while f"s{seq}" in used_ids:
+            seq += 1
+        item = _intent_from_step(
+            step,
+            case_platform=case_platform,
+            fallback_id=f"s{seq}",
+        )
+        used_ids.add(str(item["id"]))
+        out.append(item)
     return out
 
 
@@ -102,10 +142,19 @@ def build_logical_case_patch(tc: "TestCase") -> dict[str, Any]:
         body["description"] = desc
     pre = str(getattr(getattr(tc, "desc", None), "precondition", "") or "").strip()
     if pre:
-        body["preconditions"] = [pre]
+        pre_items = [part.strip() for part in re.split(r"[；;]", pre) if part.strip()]
+        if pre_items:
+            body["preconditions"] = pre_items
     steps = extract_intent_steps_from_testcase(tc)
     if steps:
         body["intent_steps"] = steps
+        logical_steps = [
+            str(s.get("text") or "").strip()
+            for s in steps
+            if str(s.get("text") or "").strip()
+        ]
+        if logical_steps:
+            body["logical_steps"] = logical_steps
     return body
 
 
@@ -117,7 +166,70 @@ def push_logical_case_update(client, tc: "TestCase") -> dict[str, Any]:
     body = build_logical_case_patch(tc)
     if not body:
         raise ValueError("无可同步字段（title / intent_steps 均为空）")
+    if tc.revision_id:
+        body["expected_revision_id"] = tc.revision_id
     return client.update_logical_case(cid, body)
+
+
+def apply_saved_revision(editor: "TestCase", sent: "TestCase", response: dict[str, Any]) -> bool:
+    """Attach the accepted design revision while preserving later edits and execution-only steps."""
+    from pathlib import Path
+    from ..model import serializer
+    from ..model.testcase import ParamValue, Step, StepSet, TestCase
+    from .logical_import import import_content_hash, logical_case_to_tc_dict
+
+    revision = str(response.get("revision_id") or "")
+    path = Path(sent.source_path)
+    if not revision or not path.is_file() or response.get("logical_case_id") != sent.logical_case_id:
+        return False
+    disk = serializer.load(str(path))
+    if not isinstance(disk, TestCase):
+        return False
+
+    def matches(tc):
+        return (tc.logical_case_id, tc.project_id, tc.automation_case_id, tc.revision_id) == (
+            sent.logical_case_id, sent.project_id, sent.automation_case_id, sent.revision_id)
+
+    if not matches(disk):
+        return False
+    baseline = logical_case_to_tc_dict(response, project_id=sent.project_id)
+    baseline.update(automation_case_id=sent.automation_case_id, data_id=sent.data_id)
+    disk_dict = serializer.testcase_to_dict(disk)
+    baseline["platform"] = disk_dict.get("platform", "")
+    disk_shells = disk_dict.get("shells") if isinstance(disk_dict.get("shells"), dict) else {}
+    base_shells = baseline.get("shells") if isinstance(baseline.get("shells"), dict) else {}
+    for shell_key in ("before", "after"):
+        if shell_key in disk_shells:
+            base_shells[shell_key] = list(disk_shells[shell_key] or [])
+    baseline["shells"] = base_shells
+    digest = import_content_hash(baseline)
+
+    def adopt(tc):
+        if "expected_results" in response:
+            tc.expected_results = list(baseline["expected_results"])
+        tc.revision_id = revision
+        tc.import_content_sha256 = digest
+        for shell in tc.shells:
+            pending = list(shell.steps)
+            while pending:
+                node = pending.pop()
+                if isinstance(node, StepSet):
+                    pending.extend(node.children)
+                elif isinstance(node, Step) and node.keyword_id == "intent_act":
+                    params = {p.param_id: p for p in node.params}
+                    linked = params.get("logical_case_id")
+                    if linked and linked.value != sent.logical_case_id:
+                        continue
+                    if "revision_id" in params:
+                        params["revision_id"].value = revision
+                    else:
+                        node.params.append(ParamValue("revision_id", revision))
+
+    adopt(disk)
+    serializer.save_testcase(disk, str(path))
+    if matches(editor):
+        adopt(editor)
+    return True
 
 
 def save_sync_action_label(tc: "TestCase | None") -> str:

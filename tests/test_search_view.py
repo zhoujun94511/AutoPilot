@@ -1,5 +1,7 @@
 """工程内检索逻辑回归（纯函数，无 GUI 搜索页）。"""
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -26,7 +28,7 @@ def _mk_project(tmp):
                 "    - step: web_browser_open\n      params:\n        url: http://x\n")
 
 
-def test_search_logic() -> bool:
+def test_search_logic() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         _mk_project(tmp)
         hits_click = search_project(tmp, "web_element_click")
@@ -36,10 +38,10 @@ def test_search_logic() -> bool:
           and len(hits_open) == 1 and hits_open[0][0].endswith("home.tc.yaml")
           and hits_none == [])
     print("检索逻辑:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_find_references() -> bool:
+def test_find_references() -> None:
     """查找引用：内建关键字按 step: 引用、ks:: 按 stepverbs 引用、map:: 字面引用；
     且避开注释里的同名子串（全文会命中、引用不命中）。"""
     with tempfile.TemporaryDirectory() as tmp:
@@ -64,10 +66,10 @@ def test_find_references() -> bool:
           and len(unified_comment) >= 1)
     print("查找引用(step/ks::/map:: 精准，避开注释):", "✅" if ok else "❌",
           f"ref={len(ref_click)} full={len(full_click)}")
-    return ok
+    assert ok
 
 
-def test_find_in_project_resolve() -> bool:
+def test_find_in_project_resolve() -> None:
     """中文名/id 子串解析后查引用；无引用时回退全文。"""
     kids = resolve_keyword_ids("安装")
     ok_resolve = any("install" in k.lower() for k in kids)
@@ -86,13 +88,11 @@ def test_find_in_project_resolve() -> bool:
     ok = ok_resolve and ok_cn and ok_sub and ok_text
     print("中文名/子串/全文回退:", "✅" if ok else "❌",
           dict(resolve=len(kids), cn=len(by_cn), sub=len(by_sub), text=len(by_text)))
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_search_logic(), test_find_references(), test_find_in_project_resolve()])
-    print("\n总结:", "✅ 工程检索逻辑全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

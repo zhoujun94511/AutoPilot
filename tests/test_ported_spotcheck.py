@@ -6,6 +6,8 @@
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # noinspection PyBroadException
 try:
@@ -53,59 +55,53 @@ def run(name, ctx, steps):
     tc = TestCase(name=name)
     tc.case.steps = steps
     res = Executor(ctx, fault_strategy=FaultStrategy.CONTINUE).run_testcase(tc)
-    fails = [r for r in res.results if r.status == "FAIL"]
-    for r in fails:
-        print(f"   ❌ {r.keyword_id}: {r.message}")
-    return res, not fails
+    assert all(row.status == "PASS" for row in res.results), res.results
 
 
-def main() -> int:
-    results = {}
-
-    # --- JSON 关键字抽样（纯逻辑）---
+def test_json_array_length() -> None:
     ctx = ExecutionContext()
     ctx.set_var("js", '{"a":{"b":1},"list":[10,20,30]}')
-    _res, ok = run("json", ctx, [
+    run("json", ctx, [
         step("json_get_json_values_num_byjsonpath", "数组个数", json="${js}",
           jsonpath="$.list[*]", num="num"),
     ])
-    results["JSON抽样"] = ok and str(ctx.get_var("num")) in ("3", "3.0")
-    print(f"JSON抽样: {'✅' if results['JSON抽样'] else '❌'} 数组个数={ctx.get_var('num')}")
+    assert str(ctx.get_var("num")) in ("3", "3.0")
 
-    # --- XML 关键字抽样（纯逻辑）---
+
+def test_xml_node_count() -> None:
     ctx = ExecutionContext()
     ctx.set_var("xm", "<r><u id='7'><n>kit</n></u></r>")
-    _res, ok = run("xml", ctx, [
+    run("xml", ctx, [
         step("xml_get_xml_nodeNum", "节点数", xml="${xm}", xpath="//u", num="cnt"),
     ])
-    results["XML抽样"] = ok and str(ctx.get_var("cnt")) == "1"
-    print(f"XML抽样: {'✅' if results['XML抽样'] else '❌'} 节点数={ctx.get_var('cnt')}")
+    assert str(ctx.get_var("cnt")) == "1"
 
-    # --- Web verify_ext 抽样（FakeDriver）---
+
+def test_web_element_properties() -> None:
     ctx = ExecutionContext()
     web_mgr(ctx).driver_factory = lambda *_a, **_k: FakeDrv()
-    _res, ok = run("web", ctx, [
+    run("web", ctx, [
         step("web_browser_open", "开", url="x", type="Headless"),
         step("web_element_get_element_visible", "可见", locator="id::a", outVar="vis"),
         step("web_element_get_element_attribute", "属性", locator="id::a",
-          attribute="href", outVar="hv"),
+          name="href", outVar="hv"),
     ])
-    results["Web抽样"] = ok
-    print(f"Web抽样: {'✅' if ok else '❌'} 可见={ctx.get_var('vis')} 属性={ctx.get_var('hv')}")
+    assert ctx.get_var("vis") is True
+    assert ctx.get_var("hv") == "/h"
 
-    # --- Mobile element_ext 抽样（FakeDriver）---
+
+def test_mobile_element_visibility() -> None:
     ctx = ExecutionContext()
     mob_mgr(ctx).driver_factory = lambda *_a, **_k: FakeDrv()
-    _res, ok = run("mobile", ctx, [
+    run("mobile", ctx, [
         step("mobile_app_start", "启动", type="Android", packageName="p", activityName="a"),
         step("mobile_element_get_element_visible", "可见", locator="id::x", outVar="mvis"),
     ])
-    results["Mobile抽样"] = ok
-    print(f"Mobile抽样: {'✅' if ok else '❌'} 可见={ctx.get_var('mvis')}")
+    assert ctx.get_var("mvis") is True
 
-    allok = all(results.values())
-    print("\n总结:", "✅ 抽样全部可执行" if allok else "❌ 存在不可执行")
-    return 0 if allok else 1
+
+def main() -> int:
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

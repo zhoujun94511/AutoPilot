@@ -106,6 +106,7 @@ class HeartbeatIn:
     capabilities: list[str] = field(default_factory=list)
     host_backends: list[str] = field(default_factory=list)
     active_job_ids: list[str] = field(default_factory=list)
+    active_job_claims: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +117,7 @@ class HeartbeatIn:
             "capabilities": list(self.capabilities),
             "host_backends": list(self.host_backends),
             "active_job_ids": list(self.active_job_ids),
+            "active_job_claims": None if self.active_job_claims is None else dict(self.active_job_claims),
         }
 
 

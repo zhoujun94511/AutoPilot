@@ -4,6 +4,8 @@
 引擎构造(循环/条件)不被误标；覆盖率口径(可实现范围)正确。
 """
 
+import pytest
+
 import os
 import sys
 
@@ -18,17 +20,17 @@ from autopilot.metadata import load_catalog
 from autopilot.metadata.keyword_meta import KeywordCatalog, KeywordMeta, classify_unsupported
 
 
-def test_classify() -> bool:
+def test_classify() -> None:
     yes = all(classify_unsupported(c + ":m")[0] for c in
               ["SAPKeyword", "MockKeyword", "MqKeyword", "WindqKeyword", "HessianKeyword"])
     no = not any(classify_unsupported(c + ":m")[0] for c in
                  ["LogicKeyword", "ExecControlKeyword", "WebElementKeyword", "HttpKeyword"])
     ok = yes and no
     print("implement 类名分类:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_catalog_counts() -> bool:
+def test_catalog_counts() -> None:
     c = load_catalog()
     total = len(c)
     unsup = c.unsupported_count()
@@ -43,10 +45,10 @@ def test_catalog_counts() -> bool:
     assert ok, f"关键字目录统计异常：总数={total} 不支持={unsup} 可实现={sup} 引擎标记={engine_ok}"
     print("覆盖率口径:", "✅" if ok else "❌",
           f"(总 {total} / 不支持 {unsup} / 可实现 {sup})")
-    return ok
+    assert ok
 
 
-def test_coverage_denominator() -> bool:
+def test_coverage_denominator() -> None:
     """用固定目录验证不支持项从可实现分母扣除，不依赖业务关键字总量。"""
     catalog = KeywordCatalog()
     catalog.add(KeywordMeta("implemented"))
@@ -56,13 +58,11 @@ def test_coverage_denominator() -> bool:
           and catalog.supported_total() == 2)
     assert ok, "覆盖率分母未扣除不支持项"
     print("覆盖率分母扣除不支持项:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_classify(), test_catalog_counts(), test_coverage_denominator()])
-    print("\n总结:", "✅ 平台专有划不支持全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

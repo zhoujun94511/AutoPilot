@@ -10,7 +10,9 @@ import copy
 import datetime
 import os
 import shutil
+import threading
 from dataclasses import dataclass
+from typing import Any
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QMessageBox
@@ -23,6 +25,8 @@ from .device_select import friendly_pick_labels
 from ...engine.keyword_store import discover_keywords as _disc
 from ...engine.scheduler import first_delay_ms, interval_ms, should_continue
 from ...engine.suite import (
+    SuiteResult,
+    _merge_dataconfig_vars,
     discover_cases,
     discover_maps,
     expand_testplan_members,
@@ -38,7 +42,7 @@ from ...keywords.registry import KeywordError
 
 
 # 仅供静态检查解析 self.* —— 运行时 Mixin 实际由 MainWindow 组合，这里"继承"只在类型检查时生效（运行时为 object，无循环依赖）。
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 if TYPE_CHECKING:
     from .window import MainWindow
     from ...engine.scheduler import Schedule
@@ -64,6 +68,37 @@ class _RunReportContext:
     base_vars: dict
 
 
+class _DebugController:
+    """Thread-safe pause/continue/step-over/stop coordinator for IDE step debugging."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._resume_event = threading.Event()
+        self._action: str = "continue"
+        self.paused: bool = False
+        self.step_index: int | None = None
+        self.step_keyword: str = ""
+        self.vars_snapshot: dict[str, Any] = {}
+
+    def on_pause(self, idx: int, step: Any, snapshot: dict[str, Any]) -> str:
+        with self._lock:
+            self._resume_event.clear()
+            self._action = "continue"
+            self.paused = True
+            self.step_index = idx
+            self.step_keyword = str(getattr(step, "keyword_id", "") or "")
+            self.vars_snapshot = dict(snapshot)
+        self._resume_event.wait()
+        with self._lock:
+            self.paused = False
+            return self._action
+
+    def resume(self, action: str) -> None:
+        with self._lock:
+            self._action = str(action or "continue").strip().lower()
+            self._resume_event.set()
+
+
 class RunMixin(_Base):
     # 下列实例属性由 MainWindow.__init__ 拥有；此处仅注解声明以满足静态检查
     _schedule: Schedule | None
@@ -73,7 +108,7 @@ class RunMixin(_Base):
     _schedule_owned_run: bool
 
     # ---- 异步执行 ----
-    def run_current_case(self) -> None:
+    def run_current_case(self, *, on_finished: Callable[[SuiteResult], None] | None = None) -> None:
         tc = self.case_editor.case
         if tc is None:
             self.console.log("没有打开的用例，请先在编辑器中打开或新建", "运行", "WARNING")
@@ -85,9 +120,35 @@ class RunMixin(_Base):
             return
         self.console.log(f"开始执行用例：{tc.name}（失败策略：{self._fault_strategy.value}）",
                          "运行")
+        if on_finished is None and tc.source_path:
+            from ...authoring.gate import is_authored_case
+            from pathlib import Path
+
+            path = Path(tc.source_path).resolve()
+            try:
+                relative = path.relative_to(Path(self.project_dir or ".").resolve()).as_posix()
+                if is_authored_case(relative, path.read_bytes()):
+                    on_finished = self._authoring_trial_callback(tc, path)
+            except (OSError, ValueError):
+                pass
         # 单用例调试（F5）生成 HTML 报告，便于本地调试后查看结果
-        self._start_worker([tc], tc.name, self._project_maps(), report=True,
-                           allow_parallel=False)
+        bps = (
+            self.case_editor.breakpoints()
+            if hasattr(self.case_editor, "breakpoints")
+            else set()
+        )
+        if bps:
+            self.console.log(
+                f"调试模式：已启用 {len(bps)} 个断点 {sorted(bps)}", "运行"
+            )
+            self._start_worker(
+                [tc], tc.name, self._project_maps(), report=True,
+                allow_parallel=False, on_finished=on_finished,
+                breakpoints=bps,
+            )
+        else:
+            self._start_worker([tc], tc.name, self._project_maps(), report=True,
+                               allow_parallel=False, on_finished=on_finished)
 
     def run_suite(self, *, allow_parallel: bool = True, unattended: bool = False) -> bool:
         """批量执行当前工程目录下所有用例（异步），完成后生成 HTML 报告。
@@ -102,7 +163,11 @@ class RunMixin(_Base):
         if self._worker is not None and self._worker.isRunning():
             self.console.log("已有执行进行中，请先停止当前执行", "运行", "WARNING")
             return False
-        cases = [load_case(p) for p in discover_cases(self.project_dir)]
+        cases = [
+            tc
+            for tc in (load_case(p) for p in discover_cases(self.project_dir))
+            if getattr(tc, "is_execute", True)
+        ]
         maps = [load_map(p) for p in discover_maps(self.project_dir)]
         if not cases:
             self.console.log("工程目录下没有用例", "运行", "WARNING")
@@ -175,6 +240,7 @@ class RunMixin(_Base):
             keyword_store=_disc(self.project_dir),
             allow_parallel=True,
             fault_times=ft,
+            dataconfig=str(tp.dataconfig or ""),
         )
 
     def run_checked(self, paths) -> None:
@@ -506,8 +572,10 @@ class RunMixin(_Base):
 
     def _start_worker(self, cases, name, maps, report: bool, keyword_store=None, *,
                       allow_parallel: bool = True, unattended: bool = False,
-                      fault_times: int = 0) -> bool:
-        if self._worker is not None:
+                      fault_times: int = 0, dataconfig: str = "",
+                      on_finished: Callable[[SuiteResult], None] | None = None,
+                      breakpoints: set[int] | None = None) -> bool:
+        if self._worker is not None or self._close_after_run:
             self.console.log("已有执行尚未完成", "运行", "WARNING")
             return False
         # 先解析并行：若走多机，跳过「单机选设备」弹窗（设备列表由并行对话框决定）
@@ -528,12 +596,22 @@ class RunMixin(_Base):
         if base_vars is None:
             self._parallel_running = False
             return False
+        proj_dir = str(base_vars.get("__project_path__") or getattr(self, "project_dir", "") or "")
+        if dataconfig and proj_dir:
+            base_vars = _merge_dataconfig_vars(proj_dir, dataconfig, base_vars)
         if run_mode == "parallel_device" and udids:
             # 报告元数据用全部并行设备；单机 __device_udid__ 由各 shard 覆盖
             base_vars["__parallel_device_udids__"] = list(udids)
             base_vars["__parallel_platform__"] = platform
             base_vars.pop("__device_udid__", None)
             base_vars.pop("__appium_caps__", None)
+        if breakpoints:
+            ctrl = _DebugController()
+            self._debug_controller = ctrl
+            base_vars["__debug_breakpoints__"] = set(breakpoints)
+            base_vars["__on_debug_pause__"] = ctrl.on_pause
+        else:
+            self._debug_controller = None
         self._warn_cases_platform_lint(cases)
         wda = getattr(self, "_inspect_wda", "") if platform == "ios" else ""
         self._run_step_count = 0
@@ -588,7 +666,28 @@ class RunMixin(_Base):
         # noinspection PyUnresolvedReferences
         self._worker.caseDone.connect(self._on_case_done)
         # noinspection PyUnresolvedReferences
-        self._worker.suiteDone.connect(self._on_suite_done)
+        worker = self._worker
+        finished_suite = None
+
+        def receive_suite(suite):
+            nonlocal finished_suite
+            finished_suite = suite
+
+        def finish_execution():
+            try:
+                if finished_suite is not None:
+                    self._on_suite_done(finished_suite)
+                    if on_finished is not None:
+                        on_finished(finished_suite)
+            finally:
+                if self._worker is worker:
+                    self._worker = None
+                worker.deleteLater()
+                if self._close_after_run:
+                    self._drain_run_status_sync()
+
+        worker.suiteDone.connect(receive_suite)
+        worker.finished.connect(finish_execution)
         self.act_stop.setEnabled(True)
         self.act_pause.setChecked(False)
         self.act_pause.setText("暂停")
@@ -713,8 +812,30 @@ class RunMixin(_Base):
             self.statusBar().showMessage(
                 f"执行中… 已完成 {getattr(self, '_run_step_count', 0)} 步")
 
+    def debug_continue(self) -> None:
+        """恢复断点挂起，继续执行至下一断点或结束。"""
+        ctrl = getattr(self, "_debug_controller", None)
+        if ctrl is not None:
+            ctrl.resume("continue")
+            self.console.log("调试器：继续执行", "运行")
+
+    def debug_step_over(self) -> None:
+        """单步步过：执行当前步骤并在下一步暂停。"""
+        ctrl = getattr(self, "_debug_controller", None)
+        if ctrl is not None:
+            ctrl.resume("step_over")
+            self.console.log("调试器：单步步过", "运行")
+
+    def debug_stop(self) -> None:
+        """终止断点调试会话。"""
+        ctrl = getattr(self, "_debug_controller", None)
+        if ctrl is not None:
+            ctrl.resume("stop")
+            self.console.log("调试器：终止执行", "运行", "WARNING")
+
     def stop_run(self) -> None:
         self.stop_schedule()
+        self.debug_stop()
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_stop()
             self._set_pause_indicator(False)
@@ -785,7 +906,7 @@ class RunMixin(_Base):
                 self.act_stop.setEnabled(False)
                 self._refresh_run_control_tips(idle=True)
             return
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker is not None:
             # 上一次还在跑：稍后重试，仍带同一代次（取消后不会误触发）
             cur = getattr(self, "_schedule_gen", 0)
             QTimer.singleShot(2000, lambda g=cur: self._schedule_tick(g))
@@ -829,8 +950,6 @@ class RunMixin(_Base):
             f"{label}：用例 {cc['total']}，通过 {cc['passed']}，未通过 {cc['failed']}，"
             f"已取消 {cc['cancelled']}，"
             f"通过率 {suite.pass_rate():.1f}%", "结果", level)
-        if hasattr(self, "_authoring_record_verify_after_run"):
-            self._authoring_record_verify_after_run(suite)
         # 多机：按 device_udid 汇总通过/失败
         by_dev: dict[str, list[int]] = {}
         for rr in getattr(suite, "results", None) or []:
@@ -938,18 +1057,6 @@ class RunMixin(_Base):
                 self.console.log(f"结构化结果：{result_path}", "报告")
             except Exception as result_err:  # noqa: BLE001
                 self.console.log(f"result.json 写入跳过：{result_err}", "报告", "WARNING")
-            # 通过→EXECUTABLE，失败→DEBUGGING
-            try:
-                from ...mgmt.run_status_sync import try_sync_run_statuses_with_session  # 延迟：仅管理台回写
-
-                if _platform_run_context() == report_context.platform_context:
-                    try_sync_run_statuses_with_session(
-                        suite, project_dir=project_dir, log=lambda m: self.console.log(m, "管理台"),
-                    )
-                else:
-                    self.console.log("管理台上下文已切换，已保留原工程报告", "管理台", "WARNING")
-            except Exception as sync_err:  # noqa: BLE001
-                self.console.log(f"状态回写跳过：{sync_err}", "管理台", "WARNING")
         self.act_stop.setEnabled(False)
         self.act_pause.blockSignals(True)
         self.act_pause.setChecked(False)
@@ -965,7 +1072,9 @@ class RunMixin(_Base):
         self._set_pause_indicator(False)
         self.statusBar().showMessage(f"{label}  通过率 {suite.pass_rate():.1f}%")
         self._parallel_running = False
-        self._worker = None
+        self._debug_controller = None
+        if report_context is not None:
+            self._queue_run_status_sync(suite, report_context)
         # 计划执行：仅「计划拍启动的 worker」才推进计数（手动跑不干扰计划）
         owned = bool(getattr(self, "_schedule_owned_run", False))
         self._schedule_owned_run = False
@@ -984,3 +1093,42 @@ class RunMixin(_Base):
             else:
                 self.console.log("计划执行结束", "计划")
                 self._schedule = None    # 计划完成，清空（否则状态残留、下次无法重排）
+
+    def _queue_run_status_sync(self, suite, context: _RunReportContext) -> None:
+        if not (context.platform_context[0] and context.platform_context[2]):
+            return
+        self._pending_run_sync.append((suite, context))
+        QTimer.singleShot(0, self._drain_run_status_sync)
+
+    def _drain_run_status_sync(self) -> None:
+        if self._mgmt_busy_http() or self._close_in_progress:
+            return
+        while self._pending_run_sync:
+            suite, context = self._pending_run_sync.popleft()
+            if _platform_run_context() == context.platform_context:
+                break
+            self.console.log("管理台上下文已切换，已保留原工程报告", "管理台", "WARNING")
+        else:
+            if self._close_after_run and self._worker is None:
+                self.close()
+            return
+
+        def sync():
+            from ...mgmt.run_status_sync import try_sync_run_statuses_with_session
+
+            lines = []
+            def context_is_current():
+                return _platform_run_context() == context.platform_context
+
+            if context_is_current():
+                try_sync_run_statuses_with_session(
+                    suite, project_dir=context.project_dir, log=lines.append,
+                    context_is_current=context_is_current,
+                )
+            return lines
+
+        def done(lines):
+            for line in lines:
+                self.console.log(line, "管理台")
+
+        self._mgmt_run_http(title="同步执行状态", work=sync, on_ok=done)

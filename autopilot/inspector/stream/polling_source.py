@@ -26,6 +26,5 @@ class PollingScreenSource(ScreenSource):
             if png:
                 img = QImage.fromData(png)
                 if not img.isNull():
-                    # noinspection PyUnresolvedReferences
-                    self.frame.emit(img)
+                    self.publish_frame(img)
             self.msleep(self._interval_ms)

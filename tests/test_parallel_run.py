@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 import threading
@@ -53,7 +55,7 @@ def _pass_result(name: str, udid: str = "") -> RunResult:
 
 # ---- 引擎 ----
 
-def test_parallel_invokes_shards() -> bool:
+def test_parallel_invokes_shards() -> None:
     """每台设备完整跑全部用例：4 条 × 2 台 = 8 次结果。"""
     calls: list[str] = []
 
@@ -80,30 +82,30 @@ def test_parallel_invokes_shards() -> bool:
           and len(suite.results) == 8
           and {r.device_udid for r in suite.results} == {"D0", "D1"})
     print("parallel 每台全量:", "✅" if ok else "❌", calls, len(suite.results))
-    return ok
+    assert ok
 
 
-def test_sequential_default() -> bool:
+def test_sequential_default() -> None:
     cases = [TestCase(name="one")]
     with patch("autopilot.engine.run.sequential.run_cases") as m:
         m.return_value = SuiteResult(name="S", results=[])
         run_suite(cases, mode="sequential")
         ok = m.called
     print("sequential:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_parallel_requires_udids() -> bool:
+def test_parallel_requires_udids() -> None:
     try:
         run_suite([TestCase(name="t")], mode="parallel_device", platform="android")
         ok = False
     except RuntimeError as e:
         ok = "device_udids" in str(e)
     print("parallel 缺 udids:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_parallel_pops_single_udid_from_base() -> bool:
+def test_parallel_pops_single_udid_from_base() -> None:
     """并行时 base 里的单机 __device_udid__ 不得覆盖各 shard 注入。"""
     seen: list[str] = []
 
@@ -122,10 +124,10 @@ def test_parallel_pops_single_udid_from_base() -> bool:
         )
     ok = set(seen) == {"X", "Y"}
     print("并行覆盖单机 udid:", "✅" if ok else "❌", seen)
-    return ok
+    assert ok
 
 
-def test_parallel_worker_drops_sibling_udid_list() -> bool:
+def test_parallel_worker_drops_sibling_udid_list() -> None:
     """并行 worker 收尾不得带着兄弟设备的 UDID 列表。"""
     seen: list[dict] = []
 
@@ -146,10 +148,10 @@ def test_parallel_worker_drops_sibling_udid_list() -> bool:
         for v in seen
     )
     print("worker 去掉兄弟 UDID 列表:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_cancel_merges_completed_shards() -> bool:
+def test_cancel_merges_completed_shards() -> None:
     """停止后 drain：FAST 必进报告；SLOW 在超时内完成也应进报告。"""
     cancel = threading.Event()
     started = threading.Event()
@@ -205,10 +207,10 @@ def test_cancel_merges_completed_shards() -> bool:
           and len(suite.results) >= 4)
     print("停止 drain 合并两机:", "✅" if ok else "❌",
           [r.device_udid for r in (suite.results if suite else [])])
-    return ok
+    assert ok
 
 
-def test_worker_exception_becomes_fail() -> bool:
+def test_worker_exception_becomes_fail() -> None:
     """Worker 抛异常 → 合成带 device_udid 的 FAIL，不静默消失。"""
 
     def fake_run_cases(_testcases, name="Suite", **_kwargs):
@@ -239,10 +241,10 @@ def test_worker_exception_becomes_fail() -> bool:
           and len(ok_dev) >= 1 and ok_dev[0].passed)
     print("Worker 异常合成 FAIL:", "✅" if ok else "❌",
           [(r.device_udid, r.passed) for r in suite.results])
-    return ok
+    assert ok
 
 
-def test_parallel_deepcopy_base_vars() -> bool:
+def test_parallel_deepcopy_base_vars() -> None:
     """各 worker deepcopy base_vars，嵌套 dict 互不污染。"""
     shared = {"nest": {"k": "v0"}}
     seen: list[str] = []
@@ -271,10 +273,10 @@ def test_parallel_deepcopy_base_vars() -> bool:
     ok = (shared["nest"]["k"] == "v0"
           and set(seen) == {"A", "B"})
     print("base_vars deepcopy:", "✅" if ok else "❌", shared, seen)
-    return ok
+    assert ok
 
 
-def test_fault_isolation_default_continues() -> bool:
+def test_fault_isolation_default_continues() -> None:
     """默认隔离：一分片失败不置 cancel，其它分片仍跑完。"""
     cancel = threading.Event()
     calls: list[str] = []
@@ -305,10 +307,10 @@ def test_fault_isolation_default_continues() -> bool:
           and suite.case_counts()["failed"] >= 1
           and suite.case_counts()["passed"] >= 1)
     print("故障隔离(默认继续):", "✅" if ok else "❌", calls, suite.case_counts())
-    return ok
+    assert ok
 
 
-def test_fault_isolation_off_cancels_others() -> bool:
+def test_fault_isolation_off_cancels_others() -> None:
     """非隔离：一分片失败 → 置 cancel。"""
     cancel = threading.Event()
 
@@ -337,20 +339,20 @@ def test_fault_isolation_off_cancels_others() -> bool:
         run_parallel_device([TestCase(name="a"), TestCase(name="b")], cfg)
     ok = cancel.is_set()
     print("非隔离失败即停其它:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_build_sessions_empty_raises() -> bool:
+def test_build_sessions_empty_raises() -> None:
     try:
         build_sessions("android", [])
         ok = False
     except RuntimeError:
         ok = True
     print("空设备 build_sessions:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_shard_empty_worker_skipped() -> bool:
+def test_shard_empty_worker_skipped() -> None:
     """1 条用例 × 3 台设备：每台都跑这一条（复跑，不是空 shard 跳过）。"""
     calls: list[int] = []
 
@@ -368,21 +370,21 @@ def test_shard_empty_worker_skipped() -> bool:
         )
     ok = len(calls) == 3 and calls == [1, 1, 1] and len(suite.results) == 3
     print("单用例多机复跑:", "✅" if ok else "❌", calls)
-    return ok
+    assert ok
 
 
 # ---- UI ----
 
-def test_ask_parallel_lt2_devices() -> bool:
+def test_ask_parallel_lt2_devices() -> None:
     from autopilot.ui.parallel_run_dialog import ask_parallel_run
     _app()
     got = ask_parallel_run(None, "android", 1, case_count=5)
     ok = got == (False, 0, True)
     print("设备<2 不弹窗:", "✅" if ok else "❌", got)
-    return ok
+    assert ok
 
 
-def test_ask_parallel_single_case_ok() -> bool:
+def test_ask_parallel_single_case_ok() -> None:
     """单用例 + 多设备仍可并行（每台各跑这一条）。"""
     from PyQt6.QtWidgets import QDialog
     from autopilot.ui.parallel_run_dialog import ask_parallel_run
@@ -391,10 +393,10 @@ def test_ask_parallel_single_case_ok() -> bool:
         got = ask_parallel_run(None, "ios", 2, case_count=1)
     ok = got == (True, 2, True)
     print("单用例可并行弹窗:", "✅" if ok else "❌", got)
-    return ok
+    assert ok
 
 
-def test_ask_parallel_cancel() -> bool:
+def test_ask_parallel_cancel() -> None:
     from PyQt6.QtWidgets import QDialog
     from autopilot.ui.parallel_run_dialog import ask_parallel_run
     _app()
@@ -402,10 +404,10 @@ def test_ask_parallel_cancel() -> bool:
         got = ask_parallel_run(None, "android", 3, case_count=3)
     ok = got is None
     print("并行对话框取消:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_ask_parallel_ok_unchecked() -> bool:
+def test_ask_parallel_ok_unchecked() -> None:
     from PyQt6.QtWidgets import QDialog, QCheckBox
     from autopilot.ui.parallel_run_dialog import ask_parallel_run
     _app()
@@ -421,10 +423,10 @@ def test_ask_parallel_ok_unchecked() -> bool:
         got = ask_parallel_run(None, "ios", 2, case_count=2)
     ok = got == (False, 0, True)
     print("不勾选并行→串行:", "✅" if ok else "❌", got)
-    return ok
+    assert ok
 
 
-def test_ask_parallel_isolate_and_android_hint() -> bool:
+def test_ask_parallel_isolate_and_android_hint() -> None:
     """确认并行时返回 isolate；Android 对话框含 4723 提示。"""
     from PyQt6.QtWidgets import QDialog, QCheckBox, QLabel
     from autopilot.ui.parallel_run_dialog import ask_parallel_run
@@ -443,10 +445,10 @@ def test_ask_parallel_isolate_and_android_hint() -> bool:
         got = ask_parallel_run(None, "android", 2, case_count=2)
     ok = got == (True, 2, False) and seen["hint"] is True
     print("隔离勾选+Android提示:", "✅" if ok else "❌", got, seen)
-    return ok
+    assert ok
 
 
-def test_resolve_parallel_cancel() -> bool:
+def test_resolve_parallel_cancel() -> None:
     import tempfile
     from autopilot.ui.main_window import MainWindow
     from autopilot.model.testcase import TestCase
@@ -461,10 +463,10 @@ def test_resolve_parallel_cancel() -> bool:
         ok = got is None
         win.close()
     print("解析并行取消:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_resolve_parallel_confirm() -> bool:
+def test_resolve_parallel_confirm() -> None:
     import tempfile
     from autopilot.ui.main_window import MainWindow
     from autopilot.model.testcase import TestCase
@@ -485,10 +487,10 @@ def test_resolve_parallel_confirm() -> bool:
               and got[4] is False)
         win.close()
     print("解析并行确认:", "✅" if ok else "❌", got)
-    return ok
+    assert ok
 
 
-def test_resolve_parallel_single_case_ok() -> bool:
+def test_resolve_parallel_single_case_ok() -> None:
     """单用例多设备仍可进入并行（每台复跑）。"""
     import tempfile
     from autopilot.ui.main_window import MainWindow
@@ -507,10 +509,10 @@ def test_resolve_parallel_single_case_ok() -> bool:
               and got[3] == ["d1", "d2"])
         win.close()
     print("单用例可解析并行:", "✅" if ok else "❌", got)
-    return ok
+    assert ok
 
 
-def test_f5_disables_parallel_dialog() -> bool:
+def test_f5_disables_parallel_dialog() -> None:
     """运行当前用例(F5) 传 allow_parallel=False，不走并行解析。"""
     import tempfile
     from autopilot.ui.main_window import MainWindow
@@ -526,7 +528,7 @@ def test_f5_disables_parallel_dialog() -> bool:
             return "sequential", "", 0, None, True
 
         def _spy_start(_cases, _name, _maps, report=False, keyword_store=None, *,
-                       allow_parallel=True, unattended=False, fault_times=0):
+                       allow_parallel=True, unattended=False, fault_times=0, on_finished=None):
             seen["allow_parallel"] = allow_parallel
             seen["report"] = report
             return True
@@ -539,10 +541,10 @@ def test_f5_disables_parallel_dialog() -> bool:
               and seen["report"] is True)
         win.close()
     print("F5 禁并行弹窗:", "✅" if ok else "❌", seen)
-    return ok
+    assert ok
 
 
-def test_parallel_skips_device_pick() -> bool:
+def test_parallel_skips_device_pick() -> None:
     """并行拍：_run_base_vars(skip_device_pick=True) 不弹选设备。"""
     import tempfile
     from autopilot.ui.main_window import MainWindow
@@ -556,10 +558,10 @@ def test_parallel_skips_device_pick() -> bool:
         ok = got is not None and "__device_udid__" not in got and dlg.call_count == 0
         win.close()
     print("并行跳过选设备:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_report_meta_parallel_devices() -> bool:
+def test_report_meta_parallel_devices() -> None:
     """_on_suite_done 报告 meta 含全部并行 UDID。"""
     from datetime import datetime
     import tempfile
@@ -590,20 +592,20 @@ def test_report_meta_parallel_devices() -> bool:
         ok = "U1" in devices.values() and "U2" in devices.values() and report_meta.project_dir == tmp
         win.close()
     print("报告 meta 并行设备:", "✅" if ok else "❌", devices)
-    return ok
+    assert ok
 
 
-def test_menu_suite_wired() -> bool:
+def test_menu_suite_wired() -> None:
     from autopilot.ui.actions import ACTIONS_BY_ID
     spec = ACTIONS_BY_ID.get("run.suite")
     ok = spec is not None and spec.slot == "run_suite"
     print("菜单运行测试套接线:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 # ---- 运行时：per-slot caps / 停止时效 / 隔离接线 ----
 
-def test_ios_per_slot_caps_no_cross_talk() -> bool:
+def test_ios_per_slot_caps_no_cross_talk() -> None:
     """并行 iOS：各 shard 的 webDriverAgentUrl/udid 与 slot 一致，无首台污染。"""
     from autopilot.runtime.device_runtime import DeviceRuntimeRegistry
 
@@ -648,10 +650,10 @@ def test_ios_per_slot_caps_no_cross_talk() -> bool:
         and "9999" not in str(c0) and "9999" not in str(c1)
     )
     print("iOS per-slot caps:", "✅" if ok else "❌", seen)
-    return ok
+    assert ok
 
 
-def test_cancel_returns_promptly() -> bool:
+def test_cancel_returns_promptly() -> None:
     """cancel 后限时 drain，超时则强制返回（不无限等待慢设备）。"""
     cancel = threading.Event()
     started = threading.Event()
@@ -695,10 +697,10 @@ def test_cancel_returns_promptly() -> bool:
     ok = elapsed < 2.0 and any(r.device_udid == "FAST" for r in suite.results)
     print("停止时效:", "✅" if ok else "❌", f"{elapsed:.2f}s",
           [r.device_udid for r in suite.results])
-    return ok
+    assert ok
 
 
-def test_worker_passes_fault_isolation() -> bool:
+def test_worker_passes_fault_isolation() -> None:
     """ExecutionWorker 把 parallel_fault_isolation 传给 run_suite。"""
     from autopilot.ui.runner import ExecutionWorker
     seen = {"iso": None}
@@ -717,7 +719,7 @@ def test_worker_passes_fault_isolation() -> bool:
         w.run()
     ok = seen["iso"] is False
     print("Worker 隔离参数贯通:", "✅" if ok else "❌", seen)
-    return ok
+    assert ok
 
 
 def test_worker_stop_terminates_tracked_context_children(monkeypatch) -> None:
@@ -734,7 +736,7 @@ def test_worker_stop_terminates_tracked_context_children(monkeypatch) -> None:
     assert terminated == [ctx]
 
 
-def test_cli_kill_on_shard_fail_flag() -> bool:
+def test_cli_kill_on_shard_fail_flag() -> None:
     """tools/run_suite.py 注册 --kill-on-shard-fail。"""
     path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -742,42 +744,11 @@ def test_cli_kill_on_shard_fail_flag() -> bool:
     src = open(path, encoding="utf-8").read()
     ok = "--kill-on-shard-fail" in src and "parallel_fault_isolation" in src
     print("CLI kill-on-shard-fail:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_parallel_invokes_shards(),
-        test_sequential_default(),
-        test_parallel_requires_udids(),
-        test_parallel_pops_single_udid_from_base(),
-        test_parallel_worker_drops_sibling_udid_list(),
-        test_cancel_merges_completed_shards(),
-        test_worker_exception_becomes_fail(),
-        test_parallel_deepcopy_base_vars(),
-        test_fault_isolation_default_continues(),
-        test_fault_isolation_off_cancels_others(),
-        test_build_sessions_empty_raises(),
-        test_shard_empty_worker_skipped(),
-        test_ask_parallel_lt2_devices(),
-        test_ask_parallel_single_case_ok(),
-        test_ask_parallel_cancel(),
-        test_ask_parallel_ok_unchecked(),
-        test_ask_parallel_isolate_and_android_hint(),
-        test_resolve_parallel_cancel(),
-        test_resolve_parallel_confirm(),
-        test_resolve_parallel_single_case_ok(),
-        test_f5_disables_parallel_dialog(),
-        test_parallel_skips_device_pick(),
-        test_report_meta_parallel_devices(),
-        test_menu_suite_wired(),
-        test_ios_per_slot_caps_no_cross_talk(),
-        test_cancel_returns_promptly(),
-        test_worker_passes_fault_isolation(),
-        test_cli_kill_on_shard_fail_flag(),
-    ])
-    print("\n总结:", "✅ 多机并行执行全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

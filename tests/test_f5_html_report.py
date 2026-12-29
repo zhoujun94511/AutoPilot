@@ -1,25 +1,28 @@
-"""UX-P2-002：F5 单用例运行应生成 HTML 报告。"""
+"""F5 enables HTML reporting, while single-step debug opts out."""
 
-from __future__ import annotations
+from unittest.mock import Mock
 
-import re
-from pathlib import Path
-
-RUN_PY = Path(__file__).resolve().parents[1] / "autopilot" / "ui" / "main_window" / "run.py"
-
-
-def _method_block(text: str, name: str) -> str:
-    m = re.search(rf"^    def {name}\(self\)[\s\S]*?(?=^    def |\Z)", text, re.MULTILINE)
-    assert m, f"{name} 未找到"
-    return m.group(0)
+from autopilot.model.testcase import Step, TestCase as Case
+from autopilot.ui.main_window.run import RunMixin
 
 
 def test_f5_run_current_case_enables_html_report():
-    block = _method_block(RUN_PY.read_text(encoding="utf-8"), "run_current_case")
-    assert "report=True" in block
-    assert "report=False" not in block
+    window = Mock()
+    window.case_editor.case = Case(name="F5")
+    window.case_editor.breakpoints.return_value = set()
+    window._worker = None
+    RunMixin.run_current_case(window)
+    window._start_worker.assert_called_once()
+    assert window._start_worker.call_args.kwargs["report"] is True
 
 
 def test_single_step_debug_still_skips_report():
-    block = _method_block(RUN_PY.read_text(encoding="utf-8"), "run_selected_step")
-    assert "report=False" in block
+    window = Mock()
+    window._worker = None
+    window._parallel_running = False
+    editor = window._current_case_editor.return_value
+    editor.case = Case(name="debug")
+    editor.selected_node.return_value = Step("web_common_sleep")
+    RunMixin.run_selected_step(window)
+    window._start_worker.assert_called_once()
+    assert window._start_worker.call_args.kwargs["report"] is False

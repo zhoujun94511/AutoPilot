@@ -1110,6 +1110,8 @@ class AiAuthoringDialog(QDialog):
         worker.finished_with.connect(
             lambda payload: self._on_job_finished(payload, action)
         )
+        # noinspection PyUnresolvedReferences
+        worker.finished.connect(worker.deleteLater)
         worker.start()
         if not self.isVisible() and self._worker is not None:
             running = self._worker
@@ -1121,7 +1123,9 @@ class AiAuthoringDialog(QDialog):
             QApplication.processEvents()
 
     def _on_job_finished(self, payload: object, action: str) -> None:
-        self._worker = None
+        sender = self.sender()
+        if sender is None or sender is self._worker:
+            self._worker = None
         self._set_busy(False)
         close_after = self._close_after_job
         self._close_after_job = False
@@ -1299,7 +1303,14 @@ class AiAuthoringDialog(QDialog):
             QMessageBox.warning(self, "无法写入", str(exc))
             return
         self.lbl_status.setText(f"已写入：{path}\n{gate.message}")
+        should_close_modal = (
+            self.isVisible()
+            or self.parent() is not None
+            or self._on_request_run is not None
+        )
         if gate.allow_upload or draft_only or self._on_request_run is None:
+            if should_close_modal:
+                self.accept()
             return
         ans = QMessageBox.question(
             self,
@@ -1308,6 +1319,8 @@ class AiAuthoringDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
+        if should_close_modal:
+            self.accept()
         if ans == QMessageBox.StandardButton.Yes:
             self._on_request_run(str(path))
 

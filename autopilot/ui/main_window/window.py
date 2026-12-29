@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import os
 import threading
+from collections import deque
 from typing import Callable, Optional, cast
 
-from PyQt6.QtCore import Qt, QByteArray, QUrl
+from PyQt6.QtCore import Qt, QByteArray, QThread, QTimer, QUrl
 from PyQt6.QtWidgets import (
     QMainWindow,
     QDockWidget,
@@ -91,6 +92,9 @@ class MainWindow(QMainWindow, RunMixin, FilesMixin, DeviceMixin, EditMixin, Mgmt
         super().__init__()
         self.project_dir = project_dir
         self._worker = None                              # 当前异步执行 worker
+        self._close_after_run = False
+        self._close_in_progress = False
+        self._pending_run_sync = deque()
         self._parallel_running = False                   # 并行批量执行中（禁用单步 F6）
         self._fault_strategy = FaultStrategy.CONTINUE    # 失败策略（#35 可切换）
         self._run_step_count = 0
@@ -690,6 +694,7 @@ class MainWindow(QMainWindow, RunMixin, FilesMixin, DeviceMixin, EditMixin, Mgmt
         _ib.reclaim_stale_local_ios_prep(
             log=lambda m: self.console.log(m, "设备"))
         self._dev_monitor = DeviceMonitor(interval=3.0)
+        self._dev_monitor.androidDiagnosticChanged.connect(self.mirror.set_android_device_hint)
         # noinspection PyUnresolvedReferences
         self._dev_monitor.changed.connect(self._on_devices_changed)
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
@@ -805,24 +810,46 @@ class MainWindow(QMainWindow, RunMixin, FilesMixin, DeviceMixin, EditMixin, Mgmt
 
     def closeEvent(self, event) -> None:
         """关窗即还原：停计划、停实时镜像、退检视会话/WDA 准备、停我们起的 Appium，避免端口残留。"""
+        if getattr(self, "_close_in_progress", False):
+            event.ignore()
+            return
+        self._close_in_progress = True
+        try:
+            self._finish_close(event)
+        finally:
+            self._close_in_progress = False
+            if not event.isAccepted() and self._pending_run_sync:
+                QTimer.singleShot(0, self._drain_run_status_sync)
+
+    def _finish_close(self, event) -> None:
+        if self._mgmt_busy_http():
+            self.console.log("管理台操作仍在进行，完成后请再关闭窗口。", "退出", "WARNING")
+            event.ignore()
+            return
+        worker = self._worker
+        if worker is not None:
+            debug_stop = getattr(self, "debug_stop", None)
+            if callable(debug_stop):
+                debug_stop()
+            if not self._close_after_run:
+                self._close_after_run = True
+                self.stop_schedule()
+                if worker.isRunning():
+                    worker.request_stop(wait_for_children=False)
+                self.console.log("正在停止本地执行并保存报告。收尾后将关闭窗口。", "退出")
+            event.ignore()
+            return
+        if self._pending_run_sync:
+            self._close_after_run = True
+            event.ignore()
+            return
+        self._close_after_run = False
         if not self._confirm_close_docs(range(len(self._open_docs))):
             event.ignore()
             return
         # 先作废计划定时器，避免关窗过程中 tick 再启 worker
         if hasattr(self, "stop_schedule"):
             self.stop_schedule()
-        worker = getattr(self, "_worker", None)
-        if worker is not None and worker.isRunning():
-            worker.request_stop()
-            worker.wait(30_000)
-            if worker.isRunning():
-                self.console.log(
-                    "执行线程仍在退出中，已取消关窗；请稍后重试，避免销毁运行中的线程。",
-                    "运行",
-                    "WARNING",
-                )
-                event.ignore()
-                return
 
         # 先协作取消慢初始化，再停镜像/等 worker，降低「超时后仍运行却销毁」风险
         # noinspection PyBroadException
@@ -842,13 +869,28 @@ class MainWindow(QMainWindow, RunMixin, FilesMixin, DeviceMixin, EditMixin, Mgmt
             self.mirror.stop(blocking=True)
         except Exception:
             pass
-        # 取消后 prepare 循环会较快退出；给足时间再关窗
-        for w in (getattr(self.inspector, "_snap_worker", None),
-                  getattr(self, "_ios_sess_worker", None),
-                  getattr(self, "_ipa_install_worker", None),
-                  getattr(self, "_mgmt_http_worker", None)):
-            if w is not None and w.isRunning():
-                w.wait(12_000)
+        # 等待可取消的设备操作。上传、登录等 HTTP 操作完成后由用户重试关窗。
+        background_workers = (
+            (getattr(self.inspector, "_snap_worker", None), "设备快照", True),
+            (getattr(self, "_ios_sess_worker", None), "iOS 会话准备", True),
+            (getattr(self, "_ipa_install_worker", None), "iOS 安装", False),
+        )
+        for worker, label, wait_on_close in background_workers:
+            if worker is None or not worker.isRunning():
+                continue
+            if wait_on_close:
+                worker.wait(12_000)
+            if worker.isRunning():
+                self.console.log(f"{label}仍在进行，完成后请再关闭窗口。", "退出", "WARNING")
+                event.ignore()
+                return
+        if any(thread.isRunning() for thread in self.findChildren(QThread)):
+            self.console.log("后台操作仍在退出，完成后请再关闭窗口。", "退出", "WARNING")
+            event.ignore()
+            return
+        if not self.mgmt_stop_local_runner_quiet():
+            event.ignore()
+            return
         if getattr(self, "_dev_monitor", None) is not None:
             # noinspection PyBroadException
             try:
@@ -856,8 +898,6 @@ class MainWindow(QMainWindow, RunMixin, FilesMixin, DeviceMixin, EditMixin, Mgmt
             except Exception:
                 pass
         self._reset_inspect_session(blocking=True)
-        if hasattr(self, "mgmt_stop_local_runner_quiet"):
-            self.mgmt_stop_local_runner_quiet()
         settings.set_window_layout_state(bytes(self.saveState().data()))
         if getattr(self, "_right_aux", None) is not None:
             settings.set_right_aux_split_state(bytes(self._right_aux.save_state().data()))

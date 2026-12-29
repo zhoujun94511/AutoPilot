@@ -126,3 +126,35 @@ def test_zip_intent_readiness_flags_missing_binding(tmp_path):
     assert ready.get("binding_file_count") == 0
     assert "lc-missing" in (ready.get("missing_binding_case_ids") or [])
     assert ready.get("hint")
+
+def test_manifest_counts_current_nested_bindings_and_ignores_disabled_branches(tmp_path):
+    import json
+    import yaml
+    from autopilot.intent.bindings import intent_signature
+    from autopilot.mgmt.binding_coverage import status_for_passed_case
+    from autopilot.mgmt.manifest import build_artifact_manifest
+
+    params = dict(intent_id="s1", action="check", target="/health", channel="http", revision_id="r1")
+    current = {"step": "intent_act", "params": params}
+    case = {"logical_case_id": "lc", "revision_id": "r1", "shells": {
+        "before": [{"stepset": "group", "children": [current]}],
+        "case": [{"is_run": False, "children": [{"step": "web_browser_open"}]}],
+    }}
+    path = tmp_path / "c.tc.yaml"
+    path.write_text(yaml.safe_dump(case), encoding="utf-8")
+    (tmp_path / "broken.tc.yaml").write_text("bad: [", encoding="utf-8")
+    (tmp_path / "bindings").mkdir()
+    binding = tmp_path / "bindings" / "lc.json"
+    signature = intent_signature("check", "/health", "", "", "http")
+    entry = {"revision_id": "r1", "intent_signature": signature, "keyword_id": "http_get"}
+    for steps, ready in [({}, 0), ({"s1": {**entry, "provisional": True}}, 0),
+                         ({"s1": {**entry, "revision_id": "old"}}, 0), ({"s1": entry}, 1)]:
+        binding.write_text(json.dumps({"revision_id": "r1", "steps": steps}), encoding="utf-8")
+        manifest = build_artifact_manifest(str(tmp_path))
+        assert manifest["required_capabilities"] == ["http"]
+        meta = manifest["intent_readiness"]
+        assert meta["missing_binding_case_ids"] == []
+        assert (meta["intent_step_count"], meta["bound_intent_step_count"]) == (1, ready)
+        assert meta["incomplete_binding_case_ids"] == ([] if ready else ["lc"])
+        assert status_for_passed_case(tc_path=str(path), project_dir=tmp_path, logical_case_id="lc") == (
+            "EXECUTABLE" if ready else "BINDING_PARTIAL")

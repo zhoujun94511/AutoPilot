@@ -55,6 +55,11 @@ def stub_modal_dialogs():
 @contextmanager
 def isolate_main_window_startup():
     """窗口构造时不回收宿主真实 iOS 会话；独立的回收逻辑测试不受影响。"""
+    from importlib.util import find_spec
+
+    if find_spec("PyQt6") is None:
+        yield
+        return
     from autopilot.ui.main_window import window as main_window
 
     original = main_window.build_statusbar

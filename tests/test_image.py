@@ -1,5 +1,7 @@
 """图像识别测试：opencv 匹配核心 + WebUI img_* + Mobile picture:: 。"""
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -40,20 +42,26 @@ def _scene(h, w, block, by, bx):
     return s
 
 
-def test_core():
+@pytest.fixture
+def template_scene(tmp_path):
     blk = _textured_block()
     scene = _scene(400, 600, blk, 150, 300)
     png = cv2.imencode(".png", scene)[1].tobytes()
-    tmp = tempfile.mkdtemp()
-    tp = os.path.join(tmp, "b.png")
+    tp = str(tmp_path / "b.png")
     cv2.imwrite(tp, blk)
+    return tp, png
+
+
+def test_core(template_scene) -> None:
+    tp, png = template_scene
     m = find_template(png, tp, threshold=0.8)
     ok = m and abs(m.cx - 324) <= 3 and abs(m.cy - 168) <= 3 and m.score > 0.99
     print("匹配核心:", "✅" if ok else "❌", m)
-    return ok, tp, png
+    assert ok
 
 
-def _check_web_img(tp, scene_png):  # 辅助函数（依赖 test_core 产物），非独立用例，勿加 test_ 前缀
+def test_web_image_keywords(template_scene) -> None:
+    tp, scene_png = template_scene
     # noinspection PyMethodMayBeStatic,PyUnusedLocal
     class WD:
         current_url = "http://x"
@@ -73,10 +81,10 @@ def _check_web_img(tp, scene_png):  # 辅助函数（依赖 test_core 产物）�
     res = Executor(ctx, fault_strategy=FaultStrategy.CONTINUE).run_testcase(tc)
     ok = ctx.get_var("found") is True and res.counts().get("FAIL", 0) == 0
     print("WebUI 图像关键字:", "✅" if ok else "❌", "found=", ctx.get_var("found"))
-    return ok
+    assert ok
 
 
-def test_mobile_picture():
+def test_mobile_picture() -> None:
     blk = _textured_block(50, 40)
     scene = _scene(600, 300, blk, 240, 95)
     png = cv2.imencode(".png", scene)[1].tobytes()
@@ -126,14 +134,11 @@ def test_mobile_picture():
     ok = ok_abs and ok_rel
     print("Mobile picture:: 点击:", "✅" if ok else "❌",
           "abs=", ok_abs, "rel=", ok_rel, "tap=", md.tapped)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    core_ok, tp, scene_png = test_core()
-    ok = all([core_ok, _check_web_img(tp, scene_png), test_mobile_picture()])
-    print("\n总结:", "✅ 全部通过" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

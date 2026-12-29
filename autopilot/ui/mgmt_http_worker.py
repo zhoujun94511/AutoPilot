@@ -13,9 +13,10 @@ class MgmtHttpWorker(QThread):
 
     done = pyqtSignal(object)
 
-    def __init__(self, fn: Callable[[], Any], parent=None) -> None:
+    def __init__(self, fn: Callable[[], Any], parent=None, *, resource_path: str = "") -> None:
         super().__init__(parent)
         self._fn = fn
+        self.resource_path = resource_path
 
     def run(self) -> None:
         try:

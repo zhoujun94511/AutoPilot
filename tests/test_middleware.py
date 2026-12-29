@@ -1,7 +1,10 @@
 """中间件关键字测试（Kafka/ES/HBase，注入 fake 客户端验证派发与 OUT，无需真实环境）。"""
 
+import json
 import os
 import sys
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # noinspection PyBroadException
@@ -27,7 +30,7 @@ def run(ctx, steps):
     return Executor(ctx, fault_strategy=FaultStrategy.CONTINUE).run_testcase(tc)
 
 
-def test_kafka() -> bool:
+def test_kafka():
     sent = {}
 
     # noinspection PyMethodMayBeStatic,PyUnusedLocal
@@ -38,7 +41,7 @@ def test_kafka() -> bool:
 
             class F:
                 @staticmethod
-                def get(_t=None): return type("M", (), {"offset": 42})()
+                def get(timeout=None): return type("M", (), {"offset": 42})()
             return F()
         def flush(self): pass
         def close(self): pass
@@ -46,12 +49,12 @@ def test_kafka() -> bool:
     ctx = ExecutionContext()
     ctx.kafka_producer_factory = lambda _hosts: FakeProducer()
     res = run(ctx, [step("produceKafkaMsg", msg="hello", topic="t1", hosts="h:9092")])
-    ok = res.counts().get("FAIL", 0) == 0 and sent.get("topic") == "t1"
-    print("Kafka produce(fake):", "✅" if ok else "❌", "sent=", sent.get("topic"))
-    return "produceKafkaMsg" in REGISTRY and ok
+    assert "produceKafkaMsg" in REGISTRY
+    assert res.counts().get("PASS") == 1, res.results
+    assert sent == {"topic": "t1", "value": b"hello"}
 
 
-def test_es() -> bool:
+def test_es():
     # noinspection PyMethodMayBeStatic,PyUnusedLocal
     class FakeES:
         def search(self, _index=None, _body=None, **_k):
@@ -60,12 +63,12 @@ def test_es() -> bool:
     ctx.es_factory = lambda _url: FakeES()
     res = run(ctx, [step("es_query_dsl", url="http://es:9200",
                       dsl='{"query":{"match_all":{}}}', result_out_var="r")])
-    ok = res.counts().get("FAIL", 0) == 0 and ctx.get_var("r")
-    print("ES query_dsl(fake):", "✅" if ok else "❌", "有结果=", bool(ctx.get_var("r")))
-    return "es_query_dsl" in REGISTRY and ok
+    assert "es_query_dsl" in REGISTRY
+    assert res.counts().get("PASS") == 1, res.results
+    assert json.loads(ctx.get_var("r"))["hits"]["hits"] == [{"_source": {"msg": "log1"}}]
 
 
-def test_hbase() -> bool:
+def test_hbase():
     store = {}
 
     # noinspection PyMethodMayBeStatic,PyUnusedLocal
@@ -88,17 +91,12 @@ def test_hbase() -> bool:
           columnFamily="cf", column="c", value="v1"),
         step("hbase_get", alias="h1", tableName="t1", rowKey="r1", outResult="row"),
     ])
-    got = ctx.get_var("row")
-    ok = res.counts().get("FAIL", 0) == 0 and got and any(b"v1" in (str(v).encode() if not isinstance(v, bytes) else v)
-                                                          or v == "v1" for v in (got.values() if isinstance(got, dict) else []))
-    print("HBase connect/put/get(fake):", "✅" if ok else "❌", "row=", got)
-    return all(k in REGISTRY for k in ("hbase_connect", "hbase_put", "hbase_get")) and res.counts().get("FAIL", 0) == 0
+    assert res.counts().get("PASS") == 3, res.results
+    assert ctx.get_var("row") == {"cf:c": "v1"}
 
 
 def main() -> int:
-    ok = all([test_kafka(), test_es(), test_hbase()])
-    print("\n总结:", "✅ 全部通过" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return pytest.main([__file__])
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from autopilot.keywords.context import ExecutionContext
 from autopilot.keywords.web import browser as br_mod
 from autopilot.keywords.web.driver import get_manager
 
-from tests.web_live_support import open_live_ctx
+from tests.web_live_support import SUITE
 
 
 def _selenium_available() -> bool:
@@ -50,33 +50,33 @@ def _playwright_available() -> bool:
         return False
 
 
-def available_engines() -> list[str]:
-    out: list[str] = []
-    if _selenium_available():
-        out.append("selenium")
-    if _playwright_available():
-        out.append("playwright")
-    return out
-
-
-pytestmark = pytest.mark.skipif(
-    not available_engines(),
-    reason="selenium / playwright 均不可用",
-)
-
-
-@pytest.fixture(params=available_engines())
+@pytest.fixture(scope="session", params=("selenium", "playwright"))
 def engine(request):
-    return request.param
+    name = request.param
+    available = _selenium_available if name == "selenium" else _playwright_available
+    if not available():
+        pytest.skip(f"{name} 浏览器或驱动不可用")
+    return name
 
 
 @pytest.fixture()
-def live_ctx(http_origin, engine):
-    ctx = open_live_ctx(http_origin, engine)
+def browser_ctx(engine):
+    ctx = ExecutionContext()
+    ctx.set_var("__web_engine__", engine)
+    manager = get_manager(ctx)
+    assert manager.engine == engine
     try:
         yield ctx
     finally:
-        get_manager(ctx).quit_all()
+        manager.quit_all()
+
+
+@pytest.fixture()
+def live_ctx(http_origin, browser_ctx):
+    assert SUITE.is_file()
+    get_manager(browser_ctx).open("", "headless")
+    br_mod.browser_locate(browser_ctx, url=f"{http_origin}/{SUITE.name}")
+    return browser_ctx
 
 
 def engine_name(ctx: ExecutionContext) -> str:

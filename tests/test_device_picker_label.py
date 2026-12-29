@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 from unittest.mock import patch
@@ -14,7 +16,7 @@ except Exception:
     pass
 
 
-def test_android_picker_line() -> bool:
+def test_android_picker_line() -> None:
     from autopilot.mobile.device_info import device_picker_line
 
     with patch("autopilot.mobile.device_info._android_prop_first",
@@ -22,10 +24,10 @@ def test_android_picker_line() -> bool:
         line = device_picker_line("Android", "SERIAL123")
     ok = line == "Pixel 8  (SERIAL123)"
     print("Android 选机行:", "✅" if ok else "❌", line)
-    return ok
+    assert ok
 
 
-def test_ios_picker_line() -> bool:
+def test_ios_picker_line() -> None:
     from autopilot.mobile.device_info import device_picker_line
 
     with patch("autopilot.mobile.device_info._ios_picker_caption",
@@ -33,10 +35,10 @@ def test_ios_picker_line() -> bool:
         line = device_picker_line("iOS", "00008140-AAA")
     ok = "iPhone 15 Pro" in line and "00008140-AAA" in line
     print("iOS 选机行:", "✅" if ok else "❌", line)
-    return ok
+    assert ok
 
 
-def test_choose_device_with_friendly_udid_return() -> bool:
+def test_choose_device_with_friendly_udid_return() -> None:
     from autopilot.ui.main_window.device_select import choose_device
 
     labels_seen = []
@@ -54,10 +56,10 @@ def test_choose_device_with_friendly_udid_return() -> bool:
     ok = (st == "ok" and pick == ("iOS", "IOSU")
           and any("FakeModel" in x for x in labels_seen))
     print("choose_device 友好名+UDID回传:", "✅" if ok else "❌", pick, labels_seen)
-    return ok
+    assert ok
 
 
-def test_friendly_pick_labels_matches_inspector_style() -> bool:
+def test_friendly_pick_labels_matches_inspector_style() -> None:
     from autopilot.ui.main_window.device_select import friendly_pick_labels
 
     with patch(
@@ -72,18 +74,11 @@ def test_friendly_pick_labels_matches_inspector_style() -> bool:
         and "00008130-BBB" in labels[1]
     )
     print("friendly_pick_labels:", "✅" if ok else "❌", labels)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_android_picker_line(),
-        test_ios_picker_line(),
-        test_choose_device_with_friendly_udid_return(),
-        test_friendly_pick_labels_matches_inspector_style(),
-    ])
-    print("\n总结:", "✅ 选机友好名全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

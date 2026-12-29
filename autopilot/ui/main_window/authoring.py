@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ...model import serializer
 from ...runtime import settings
 from ..platform_labels import default_authoring_platform
 
@@ -95,37 +98,45 @@ class AuthoringMixin(_Base):
                 pass
         if hasattr(self, "_on_file_activated"):
             self._on_file_activated(target)
-        # 记下待验证路径；``_on_suite_done`` 里按结果回写门禁
-        self._authoring_pending_verify = target
-        if hasattr(self, "run_current_case"):
-            self.run_current_case()
-
-    @staticmethod
-    def _suite_failed_count(suite) -> int:
-        """套件失败用例数；取不到时按失败处理（不敢放行上传）。"""
-        try:
-            return int((suite.case_counts() or {}).get("failed", 0) or 0)
-        except (AttributeError, TypeError, ValueError):
-            return 1
-
-    def _authoring_record_verify_after_run(self, suite) -> None:
-        """F5/套件结束后：若是链路 3 待验证草稿且全部通过，记为 dry_run 已验证。"""
-        pending = getattr(self, "_authoring_pending_verify", "") or ""
-        self._authoring_pending_verify = ""
-        if not pending:
+        case = self.case_editor.case
+        target_path = Path(target).resolve()
+        if case is None or not case.source_path or Path(case.source_path).resolve() != target_path:
             return
+        self.run_current_case(on_finished=self._authoring_trial_callback(case, target_path))
+
+    def _authoring_trial_callback(self, case, target_path: Path):
+        # F5 executes the editor buffer. Only certify the saved version that can be uploaded.
+        snapshot = serializer.testcase_to_dict(case)
+
+        def record_trial(suite):
+            self._authoring_record_verify_after_run(suite, target_path, snapshot)
+
+        return record_trial
+
+    def _authoring_record_verify_after_run(self, suite, pending: Path, snapshot: dict) -> None:
+        """回写发起这次试跑的已保存用例及其实际执行结果。"""
+        from ...authoring.gate import GateResult, record_gate_result
+
         try:
-            from ...authoring.gate import GateResult, record_gate_result
-        except ImportError:
-            return
-        if getattr(suite, "status", "") == "cancelled" or self._suite_failed_count(suite):
-            if hasattr(self, "console") and self.console is not None:
+            result = suite.results[0] if len(suite.results) == 1 else None
+            if result is None or not result.source_path or Path(result.source_path).resolve() != pending:
+                return
+            content = pending.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            model = serializer.yaml.safe_load(content)
+            if not isinstance(model, dict) or model.get("type") != "testcase":
+                return
+            saved_case = serializer.dict_to_testcase(model)
+            if serializer.testcase_to_dict(saved_case) != snapshot:
+                self.console.log("草稿与试跑版本不同，请保存后重新试跑", source="authoring")
+                return
+            if suite.status != "succeeded" or not result.passed:
+                record_gate_result(pending, GateResult(ok=False, message="本地试跑未通过"), digest=digest)
                 self.console.log(
                     f"[authoring] 试跑未通过，仍禁止直接上传：{pending}",
                     source="authoring",
                 )
-            return
-        try:
+                return
             gate = GateResult(
                 ok=True,
                 message="本地试跑通过，可以上传或远程批跑",
@@ -133,13 +144,13 @@ class AuthoringMixin(_Base):
                 details=["dry_run"],
                 verified_by="dry_run",
             )
-            record_gate_result(pending, gate)
+            record_gate_result(pending, gate, digest=digest)
             if hasattr(self, "console") and self.console is not None:
                 self.console.log(
                     f"[authoring] 试跑通过，已更新验证状态：{pending}",
                     source="authoring",
                 )
-        except (OSError, TypeError, ValueError, RuntimeError) as exc:
+        except (OSError, TypeError, ValueError, AttributeError, RuntimeError, serializer.yaml.YAMLError) as exc:
             if hasattr(self, "console") and self.console is not None:
                 self.console.log(
                     f"[authoring] 验证状态回写失败：{exc}",

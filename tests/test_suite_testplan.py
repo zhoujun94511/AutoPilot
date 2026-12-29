@@ -4,6 +4,8 @@
 以及既有 .tp XML 的加载。
 """
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -30,52 +32,44 @@ def _win(tmp):
     return MainWindow(project_dir=tmp, config_dir="")
 
 
-def test_suite_editor() -> bool:
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            win = _win(tmp)
-            p = win.create_resource("suite", tmp, "s1")
-            win._on_file_activated(p)                 # 打开套件编辑器
-            opened = win.center.currentWidget() is win.suite_editor
-            win.suite_editor.set_default_platform("ios")
-            win.suite_editor.insert_step("log", None)  # 无选中 → 进 before
-            platform_ok = win.suite_editor._case_platform() == "ios"
-            win._save_suite()
-            ts = serializer.load(p)
-            ok = (opened and platform_ok and win.suite_editor.rowCount() == 1
-                  and len(ts.before.steps) == 1 and ts.before.steps[0].keyword_id == "log")
-            win.close()
-    except ImportError as e:
-        print("套件编辑器: ⏭ 跳过(", e, ")")
-        return True
+def test_suite_editor() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        win = _win(tmp)
+        p = win.create_resource("suite", tmp, "s1")
+        win._on_file_activated(p)                 # 打开套件编辑器
+        opened = win.center.currentWidget() is win.suite_editor
+        win.suite_editor.set_default_platform("ios")
+        win.suite_editor.insert_step("log", None)  # 无选中 → 进 before
+        platform_ok = win.suite_editor._case_platform() == "ios"
+        win._save_suite()
+        ts = serializer.load(p)
+        ok = (opened and platform_ok and win.suite_editor.rowCount() == 1
+              and len(ts.before.steps) == 1 and ts.before.steps[0].keyword_id == "log")
+        win.close()
     print("套件编辑器 插入→保存→重载:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_testplan_editor() -> bool:
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            win = _win(tmp)
-            p = win.create_resource("testplan", tmp, "plan1")
-            win._on_file_activated(p)
-            ed = win.testplan_editor
-            opened = win.center.currentWidget() is ed
-            ed.ed_dataconfig.setText("DataConfig.properties")
-            ed.sp_fault.setValue(2)
-            ed.testplan.members.append("cases/login.tc.yaml")
-            win._save_testplan()
-            tp = serializer.load(p)
-            ok = (opened and tp.dataconfig == "DataConfig.properties"
-                  and tp.fault_times == 2 and "cases/login.tc.yaml" in tp.members)
-            win.close()
-    except ImportError as e:
-        print("测试计划编辑器: ⏭ 跳过(", e, ")")
-        return True
+def test_testplan_editor() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        win = _win(tmp)
+        p = win.create_resource("testplan", tmp, "plan1")
+        win._on_file_activated(p)
+        ed = win.testplan_editor
+        opened = win.center.currentWidget() is ed
+        ed.ed_dataconfig.setText("DataConfig.properties")
+        ed.sp_fault.setValue(2)
+        ed.testplan.members.append("cases/login.tc.yaml")
+        win._save_testplan()
+        tp = serializer.load(p)
+        ok = (opened and tp.dataconfig == "DataConfig.properties"
+              and tp.fault_times == 2 and "cases/login.tc.yaml" in tp.members)
+        win.close()
     print("测试计划 编辑→保存→重载:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_legacy_tp_load() -> bool:
+def test_legacy_tp_load() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         p = os.path.join(tmp, "old.tp")
         with open(p, "w", encoding="utf-8") as f:
@@ -89,13 +83,11 @@ def test_legacy_tp_load() -> bool:
     ok = (tp.name == "oldplan" and tp.dataconfig == "dc.properties"
           and tp.fault_times == 3 and tp.members == ["a.tc", "b.ts"])
     print("既有 .tp XML 加载:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_suite_editor(), test_testplan_editor(), test_legacy_tp_load()])
-    print("\n总结:", "✅ 套件/测试计划全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

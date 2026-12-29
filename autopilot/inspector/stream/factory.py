@@ -23,6 +23,7 @@ def _ios_source(opts: dict, grab) -> Optional[ScreenSource]:
             str(opts.get("hevc_udid") or ""),
             max_width=int(opts.get("hevc_max_width") or 1080),
             fallback_grab=grab,
+            session=opts.get("hevc_session"),
         )
     if opts.get("avf_capture"):
         from .avf_source import AvfScreenSource

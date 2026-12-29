@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -24,7 +26,7 @@ def _ensure_app():
     return _APP
 
 
-def test_action_registered() -> bool:
+def test_action_registered() -> None:
     from autopilot.ui.actions import ACTIONS_BY_ID, MENUS
     ok_act = "search.find_references" in ACTIONS_BY_ID
     ok_slot = ACTIONS_BY_ID["search.find_references"].slot == "find_references_action"
@@ -40,40 +42,34 @@ def test_action_registered() -> bool:
     ok = ok_act and ok_slot and ok_menu and ok_tp
     print("动作/菜单注册:", "✅" if ok else "❌",
           dict(act=ok_act, slot=ok_slot, menu=ok_menu, testplan=ok_tp))
-    return ok
+    assert ok
 
 
-def test_run_find_references_panel() -> bool:
+def test_run_find_references_panel() -> None:
     _ensure_app()
-    try:
-        from autopilot.ui.main_window import MainWindow
-        from autopilot.model import serializer
-        from autopilot.model.testcase import TestCase, Step, ParamValue
+    from autopilot.ui.main_window import MainWindow
+    from autopilot.model import serializer
+    from autopilot.model.testcase import TestCase, Step, ParamValue
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tc = TestCase(name="c1")
-            tc.case.steps = [Step("log", params=[ParamValue("message", "x")])]
-            serializer.save_testcase(tc, os.path.join(tmp, "c1.tc.yaml"))
-            win = MainWindow(project_dir=tmp, config_dir="")
-            win._run_find_references("log")
-            n = win.search_results._list.count()
-            ok_hits = n >= 1
-            dock = win._docks.get("查找引用")
-            ok_dock = dock is not None
-            # 直接断言动作绑定
-            ok_slot = callable(getattr(win, "find_references_action", None))
-            win.close()
-            ok = ok_hits and ok_dock and ok_slot
-    except Exception as e:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        print("查找引用面板: ⏭ 跳过(", e, ")")
-        return True
+    with tempfile.TemporaryDirectory() as tmp:
+        tc = TestCase(name="c1")
+        tc.case.steps = [Step("log", params=[ParamValue("message", "x")])]
+        serializer.save_testcase(tc, os.path.join(tmp, "c1.tc.yaml"))
+        win = MainWindow(project_dir=tmp, config_dir="")
+        win._run_find_references("log")
+        n = win.search_results._list.count()
+        ok_hits = n >= 1
+        dock = win._docks.get("查找引用")
+        ok_dock = dock is not None
+        # 直接断言动作绑定
+        ok_slot = callable(getattr(win, "find_references_action", None))
+        win.close()
+        ok = ok_hits and ok_dock and ok_slot
     print("查找引用面板:", "✅" if ok else "❌", n if ok_hits else 0)
-    return ok
+    assert ok
 
 
-def test_map_ref_helper() -> bool:
+def test_map_ref_helper() -> None:
     _ensure_app()
     from autopilot.ui.widgets.map_editor import MapEditor
     from autopilot.model.mapfile import MapFile, MapElement
@@ -89,10 +85,10 @@ def test_map_ref_helper() -> bool:
     ref = ed.current_map_ref()
     ok = ref == "map::login::btnLogin"
     print("对象库 map 引用串:", "✅" if ok else "❌", ref)
-    return ok
+    assert ok
 
 
-def test_search_panel_has_input() -> bool:
+def test_search_panel_has_input() -> None:
     _ensure_app()
     from PyQt6.QtWidgets import QLineEdit, QPushButton
     from autopilot.ui.widgets.search_results_panel import SearchResultsPanel
@@ -105,18 +101,11 @@ def test_search_panel_has_input() -> bool:
     p._emit_search()
     ok2 = got == ["log"]
     print("查找引用输入框:", "✅" if ok and ok2 else "❌", got)
-    return ok and ok2
+    assert ok and ok2
 
 
 def main() -> int:
-    ok = all([
-        test_action_registered(),
-        test_search_panel_has_input(),
-        test_run_find_references_panel(),
-        test_map_ref_helper(),
-    ])
-    print("\n总结:", "✅" if ok else "❌")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

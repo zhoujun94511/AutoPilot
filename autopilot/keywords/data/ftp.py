@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import os
-from ftplib import FTP
 from typing import Any
 
 from ..registry import keyword, KeywordError
@@ -23,6 +22,7 @@ def _manager(ctx: ExecutionContext) -> dict:
 
 
 def default_ftp_factory(host: str, port: int, user: str, pwd: str, path: str):
+    from ftplib import FTP
     ftp = FTP()
     ftp.connect(host, port)
     ftp.login(user, pwd)
@@ -49,12 +49,30 @@ def _client(ctx: ExecutionContext, alias: str):
     return c
 
 
+def _resolve_ftp_local_path(ctx: ExecutionContext, position: str, filename: str) -> str:
+    from ...runtime.paths import assert_contained_path, join_project, to_native
+
+    pos = str(position or "").strip()
+    fn = to_native(filename)
+    proj = str(ctx.get_var("__project_path__", "") or getattr(ctx, "project_path", None) or os.getcwd())
+    if pos == "工程":
+        target = join_project(proj, fn)
+        return assert_contained_path(target, raw_path=filename, project_dir=proj)
+    if pos in ("", "本地"):
+        if not os.path.isabs(fn) and pos == "" and ctx.get_var("__project_path__", ""):
+            target = join_project(proj, fn)
+            return assert_contained_path(target, raw_path=filename, project_dir=proj)
+        return assert_contained_path(fn, raw_path=filename)
+    target = os.path.normpath(os.path.join(to_native(pos), fn))
+    return assert_contained_path(target, raw_path=target)
+
+
 # noinspection PyPep8Naming
 @keyword("ftp_ftpclient_uploadFile", name="上传文件", category="Public",
          legacy_impl="FtpKeyword:uploadFile")
 def upload_file(ctx: ExecutionContext, alias="", localFilePosition="", localFile="",
                 remoteFile="", **_kw) -> None:
-    local = os.path.join(localFilePosition, localFile) if localFilePosition else localFile
+    local = _resolve_ftp_local_path(ctx, localFilePosition, localFile)
     with open(local, "rb") as f:
         _client(ctx, alias).storbinary(f"STOR {remoteFile}", f)
 
@@ -64,7 +82,10 @@ def upload_file(ctx: ExecutionContext, alias="", localFilePosition="", localFile
          legacy_impl="FtpKeyword:downloadFile")
 def download_file(ctx: ExecutionContext, alias="", remoteFile="", localFilePosition="",
                   localFile="", **_kw) -> None:
-    local = os.path.join(localFilePosition, localFile) if localFilePosition else localFile
+    local = _resolve_ftp_local_path(ctx, localFilePosition, localFile)
+    parent = os.path.dirname(local)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(local, "wb") as f:
         _client(ctx, alias).retrbinary(f"RETR {remoteFile}", f.write)
 

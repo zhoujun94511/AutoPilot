@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from autopilot.keywords.context import ExecutionContext
 from autopilot.keywords.registry import KeywordError
 from autopilot.keywords.web import browser as br_mod
 from autopilot.keywords.web import element as el_mod
@@ -202,13 +201,15 @@ def test_live_iframe_switch(live_ctx):
 
 def test_live_window_switch(live_ctx, monkeypatch):
     monkeypatch.setattr(el_mod.time, "sleep", lambda *_a, **_k: None)
-    before = len(driver(live_ctx).window_handles)
+    drv = driver(live_ctx)
+    before = set(drv.window_handles)
     el_mod.element_click_and_switch(live_ctx, locator=_id("btn-new"))
-    after = len(driver(live_ctx).window_handles)
-    assert after >= before
+    assert set(drv.window_handles) - before == {drv.current_window_handle}
+    assert el_mod.get_element_text(live_ctx, locator=_id("title-b"), outVar="h")["h"] == "Page B"
+    br_mod.browser_switch_window(live_ctx, title="PW Suite Fixture", mode="精确匹配")
+    assert drv.current_window_handle in before
     br_mod.browser_switch_window(live_ctx, title="PW Suite B", mode="模糊匹配")
     assert "PW Suite B" in br_mod.browser_get_title(live_ctx, title="t")["t"]
-    assert el_mod.get_element_text(live_ctx, locator=_id("title-b"), outVar="h")["h"] == "Page B"
     br_mod.browser_close_and_switch(live_ctx)
     assert "PW Suite Fixture" in br_mod.browser_get_title(live_ctx, title="t")["t"]
 
@@ -292,25 +293,21 @@ def test_live_verify_status_variants(live_ctx):
     verify_mod.verify_element_selected(live_ctx, locator=_id("chk"), isSelected="true")
 
 
-def test_live_browser_open_activate_quit(http_origin, engine):
-    ctx = ExecutionContext()
-    ctx.set_var("__web_engine__", engine)
+def test_live_browser_open_activate_quit(http_origin, browser_ctx):
+    ctx = browser_ctx
     br_mod.browser_open(
         ctx, url=f"{http_origin}/web_pw_suite.html", type="headless", alias="a"
     )
     br_mod.browser_open(
         ctx, url=f"{http_origin}/web_pw_suite_b.html", type="headless", alias="b"
     )
-    try:
-        br_mod.browser_activate(ctx, alias="a")
-        assert "web_pw_suite.html" in br_mod.browser_get_url(ctx, outVar="u")["u"]
-        br_mod.browser_activate(ctx, alias="b")
-        assert "PW Suite B" in br_mod.browser_get_title(ctx, title="t")["t"]
-        br_mod.browser_close(ctx)
-        br_mod.browser_activate(ctx, alias="a")
-        assert "Suite" in br_mod.browser_get_title(ctx, title="t")["t"]
-    finally:
-        get_manager(ctx).quit_all()
+    br_mod.browser_activate(ctx, alias="a")
+    assert "web_pw_suite.html" in br_mod.browser_get_url(ctx, outVar="u")["u"]
+    br_mod.browser_activate(ctx, alias="b")
+    assert "PW Suite B" in br_mod.browser_get_title(ctx, title="t")["t"]
+    br_mod.browser_close(ctx)
+    br_mod.browser_activate(ctx, alias="a")
+    assert "Suite" in br_mod.browser_get_title(ctx, title="t")["t"]
 
 
 def test_live_image_keywords(live_ctx, monkeypatch):
@@ -385,17 +382,19 @@ def test_live_keys_and_switch_last_window(live_ctx, monkeypatch):
     el_mod.key_press_with_selenium(
         live_ctx, locator=_id("inp"), modifierkey="", key="Enter", count="1"
     )
-    before = len(driver(live_ctx).window_handles)
+    drv = driver(live_ctx)
+    original = drv.current_window_handle
+    before = set(drv.window_handles)
     el_mod.element_click_and_switch(live_ctx, locator=_id("btn-new"))
-    assert len(driver(live_ctx).window_handles) >= before
+    assert set(drv.window_handles) - before == {drv.current_window_handle}
+    drv.switch_to.window(original)
     br_mod.browser_switch_window(live_ctx, title="", mode="模糊匹配")
     assert "PW Suite B" in br_mod.browser_get_title(live_ctx, title="t")["t"]
     br_mod.browser_close_and_switch(live_ctx)
 
 
-def test_live_quit_alias_and_kill_all(http_origin, engine):
-    ctx = ExecutionContext()
-    ctx.set_var("__web_engine__", engine)
+def test_live_quit_alias_and_kill_all(http_origin, browser_ctx):
+    ctx = browser_ctx
     br_mod.browser_open(
         ctx, url=f"{http_origin}/web_pw_suite.html", type="headless", alias="x"
     )

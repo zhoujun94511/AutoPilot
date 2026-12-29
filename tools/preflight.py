@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -200,17 +202,15 @@ def _probe(exe: str, args: list[str], timeout: int = 8) -> tuple[bool, str]:
         return True, path   # 装了但探测失败，仍算存在
 
 
-def _run_full(exe: str, args: list[str], timeout: int = 20) -> str:
-    """运行外部命令并返回 stdout+stderr 全部文本（命令缺失或失败返回空串）。"""
-    path = shutil.which(exe)
-    if not path:
-        return ""
-    # noinspection PyBroadException
-    try:
-        r = subprocess.run([path, *args], capture_output=True, timeout=timeout)
-        return ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace")
-    except Exception:
-        return ""
+def _installed_drivers(appium: str) -> dict[str, str]:
+    result = subprocess.run([appium, "driver", "list", "--installed", "--json"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            timeout=25, check=True)
+    entries = json.loads(result.stdout)
+    if not isinstance(entries, dict) or any(not isinstance(v, dict) for v in entries.values()):
+        raise ValueError("Appium 驱动清单格式无效")
+    return {name: str(info.get("version") or "") for name, info in entries.items()
+            if info.get("installed", True)}
 
 
 def _port_open(port: int, host: str = "127.0.0.1") -> bool:
@@ -249,21 +249,19 @@ def check_mobile_runtime() -> None:
     _line("Appium CLI", "OK" if has_appium else "WARN",
           (f"v{aver}" if has_appium else "未找到 appium → npm i -g appium"))
     if has_appium:
-        # `appium driver list --installed` 把结果打到 stderr，驱动名在表头之后的多行里，
-        # 故必须扫「全部输出」而非首行。
-        text = _run_full("appium", ["driver", "list", "--installed"], timeout=25).lower()
-        u2 = "uiautomator2" in text
-        # 注意分层：resources/re_uiautomator 是「设备侧」server apk（建会话时装到手机），
-        # 与这里的「宿主侧」Appium uiautomator2 Node 驱动是两回事——前者替代不了后者。
-        _line("  driver uiautomator2", "OK" if u2 else "WARN",
-              "已装（宿主侧 Node 驱动）" if u2 else
-              "未装 → appium driver install uiautomator2（设备侧 apk 已内置，但仍需此宿主驱动）")
-        if not u2:
+        try:
+            installed = _installed_drivers(shutil.which("appium") or "appium")
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            _line("  Appium 驱动", "WARN", f"无法读取已安装驱动清单：{exc}")
             _n_warn += 1
-        if platform.system() == "Darwin":   # 仅 macOS 才用得上 Appium 的 xcuitest
-            xc = "xcuitest" in text
-            _line("  driver xcuitest", "OK" if xc else "WARN",
-                  "已装（iOS/Mac）" if xc else "未装 → appium driver install xcuitest")
+        else:
+            for driver in _mobile_drivers():
+                if driver in installed:
+                    _line(f"  driver {driver}", "OK", f"已装（宿主侧）{installed[driver]}")
+                else:
+                    guide = "android" if driver == "uiautomator2" else "ios"
+                    _line(f"  driver {driver}", "WARN", f"宿主驱动未装，安装方式见 docs/setup/{guide}.md")
+                    _n_warn += 1
     else:
         _n_warn += 1
 
@@ -330,17 +328,34 @@ def do_install(groups: list[str]) -> int:
     return subprocess.call(cmd, cwd=str(_ROOT))
 
 
-def do_install_drivers() -> int:
+def _mobile_drivers() -> list[str]:
+    return ["uiautomator2", "xcuitest"] if platform.system() == "Darwin" else ["uiautomator2"]
+
+
+def do_install_drivers(uiautomator2_version: str | None = None) -> int:
     """安装 Android（及 macOS 上 iOS）所需的宿主侧 Appium Node 驱动。"""
     appium = shutil.which("appium")
     if not appium:
         print("未找到 appium（先 npm i -g appium），无法安装驱动")
         return 2
-    drivers = ["uiautomator2"] + (["xcuitest"] if platform.system() == "Darwin" else [])
+    try:
+        installed = _installed_drivers(appium)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(f"无法读取 Appium 已安装驱动清单：{exc}")
+        return 2
     rc = 0
-    for d in drivers:
-        print(f"\n[安装驱动] appium driver install {d}")
-        rc |= subprocess.call([appium, "driver", "install", d])
+    for driver in _mobile_drivers():
+        version = uiautomator2_version if driver == "uiautomator2" else None
+        if driver in installed:
+            if version and installed[driver] != version:
+                print(f"{driver} 当前版本为 {installed[driver]}，要求版本为 {version}，请先确认版本切换")
+                rc = 1
+            else:
+                print(f"{driver} 已安装 {installed[driver]}")
+            continue
+        spec = f"{driver}@{version}" if version else driver
+        print(f"\n[安装驱动] appium driver install {spec}")
+        rc |= subprocess.call([appium, "driver", "install", spec])
     return rc
 
 
@@ -368,12 +383,20 @@ def main() -> int:
     ap.add_argument("--install-all", action="store_true", help="安装全部可选能力")
     ap.add_argument("--install-drivers", action="store_true",
                     help="安装宿主侧 Appium 驱动（uiautomator2；macOS 另装 xcuitest）")
+    ap.add_argument("--uiautomator2-version", metavar="X.Y.Z",
+                    help="配合 --install-drivers 指定兼容的 UiAutomator2 驱动版本")
     ap.add_argument("--parallel-preview", type=int, default=0, metavar="N",
                     help="预检 N 个并行 worker 的端口池（不连真机）")
     args = ap.parse_args()
 
+    if args.uiautomator2_version is not None:
+        if not args.install_drivers:
+            ap.error("--uiautomator2-version 需配合 --install-drivers")
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?",
+                            args.uiautomator2_version):
+            ap.error("--uiautomator2-version 需要完整版本号，例如 8.7.3")
     if args.install_drivers:
-        return do_install_drivers()
+        return do_install_drivers(args.uiautomator2_version)
 
     if args.install or args.install_all:
         groups = ([g for g in EXTRAS if g != "core"] if args.install_all
@@ -398,8 +421,8 @@ def main() -> int:
     if _n_fail:
         print(f"  {_R}❌ 核心未就绪（{_n_fail} 项）——先 pip install -e . 再启动{_RESET}")
     elif _n_warn:
-        print(f"  {_Y}⚠ 核心就绪，可正常启动；{_n_warn} 项可选能力缺失（按需 "
-              f"pip install -e .[<能力>] 或 tools/preflight.py --install <能力>）{_RESET}")
+        print(f"  {_Y}⚠ 核心就绪，可正常启动；{_n_warn} 项可选检查需处理。"
+              f"使用相关功能时，请按上方对应项的提示处理。{_RESET}")
     else:
         print(f"  {_G}✅ 全部就位{_RESET}")
     return 1 if _n_fail else 0

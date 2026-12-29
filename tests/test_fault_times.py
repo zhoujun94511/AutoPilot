@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 import tempfile
@@ -46,34 +48,34 @@ def _case_with(kid: str, **params) -> TestCase:
     return tc
 
 
-def test_fault_times_zero() -> bool:
+def test_fault_times_zero() -> None:
     _COUNTER["n"] = 0
     tc = _case_with("_test_always_fail")
     res = run_cases([tc], fault_times=0, fault_strategy=FaultStrategy.CONTINUE)
     ok = (not res.results[0].passed) and _COUNTER["n"] == 1
     print("fault_times=0 只跑一次:", "✅" if ok else "❌", _COUNTER["n"])
-    return ok
+    assert ok
 
 
-def test_fault_times_retry_then_pass() -> bool:
+def test_fault_times_retry_then_pass() -> None:
     _COUNTER["n"] = 0
     tc = _case_with("_test_flaky_pass", fail_times="1")
     res = run_cases([tc], fault_times=1, fault_strategy=FaultStrategy.CONTINUE)
     ok = res.results[0].passed and _COUNTER["n"] == 2
     print("失败后重试成功:", "✅" if ok else "❌", _COUNTER["n"], res.results[0].passed)
-    return ok
+    assert ok
 
 
-def test_fault_times_exhaust() -> bool:
+def test_fault_times_exhaust() -> None:
     _COUNTER["n"] = 0
     tc = _case_with("_test_always_fail")
     res = run_cases([tc], fault_times=2, fault_strategy=FaultStrategy.CONTINUE)
     ok = (not res.results[0].passed) and _COUNTER["n"] == 3
     print("用尽重试仍失败:", "✅" if ok else "❌", _COUNTER["n"])
-    return ok
+    assert ok
 
 
-def test_fault_times_cancel() -> bool:
+def test_fault_times_cancel() -> None:
     _COUNTER["n"] = 0
     ev = threading.Event()
 
@@ -94,10 +96,10 @@ def test_fault_times_cancel() -> bool:
     # 首次 FAIL 后 cancel，不应再重试到 6 次
     ok = _COUNTER["n"] == 1 and len(res.results) == 1
     print("取消后不再重试:", "✅" if ok else "❌", _COUNTER["n"])
-    return ok
+    assert ok
 
 
-def test_expand_and_run_testplan() -> bool:
+def test_expand_and_run_testplan() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tc = TestCase(name="t1")
         tc.case.steps = [Step("log", params=[ParamValue("message", "hi")])]
@@ -110,19 +112,11 @@ def test_expand_and_run_testplan() -> bool:
         ok_run = suite.case_counts()["passed"] == 1
     ok = ok_exp and ok_run
     print("测试计划展开+执行:", "✅" if ok else "❌", ok_exp, ok_run)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_fault_times_zero(),
-        test_fault_times_retry_then_pass(),
-        test_fault_times_exhaust(),
-        test_fault_times_cancel(),
-        test_expand_and_run_testplan(),
-    ])
-    print("\n总结:", "✅" if ok else "❌")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

@@ -42,6 +42,19 @@ def run(argv: Optional[list[str]] = None) -> int:
         from ..runtime import settings          # 否则恢复上次工程；无则空工作区
         last = settings.last_project()
         project = last if (last and os.path.isdir(last)) else ""
+    if project and os.path.isdir(project):
+        project = os.path.abspath(project)
+        project_real = os.path.normcase(os.path.realpath(project))
+        cwd_real = os.path.normcase(os.path.realpath(os.getcwd()))
+        parent = os.path.dirname(project_real)
+        if parent != project_real and (
+            cwd_real == project_real or cwd_real.startswith(project_real + os.sep)
+        ):
+            # 应用日志和常驻子进程在窗口创建前使用工作目录。让它们留在工程之外，
+            # 避免从工程目录启动 IDE 后，即使卸载工程树也无法移动目录。
+            if config:
+                config = os.path.abspath(config)
+            os.chdir(parent)
     from ..runtime.log import setup_logging, get_logger
     logfile = setup_logging()         # 装配文件(轮转)+ stderr 日志，全局一次
     from ..ui.branding import app_icon, APP_NAME, set_macos_app_name, set_macos_app_icon, set_windows_app_id, configure_app_font
@@ -83,20 +96,22 @@ def _install_graceful_shutdown(app: QApplication, window: MainWindow) -> None:
 
     app.aboutToQuit.connect(_stop_background)
 
-    triggered = {"v": False}
+    close_pending = False
+
+    def _close_from_signal() -> None:
+        nonlocal close_pending
+        try:
+            if window.close():
+                app.quit()
+        finally:
+            close_pending = False
 
     def _handle_signal(*_a) -> None:
-        if triggered["v"]:
+        nonlocal close_pending
+        if close_pending:
             return
-        triggered["v"] = True
-        # 先停后台线程/子进程，再关窗口（closeEvent 会再幂等停一次），最后退出事件循环
-        _stop_background()
-        # noinspection PyBroadException
-        try:
-            window.close()
-        except Exception:
-            pass
-        app.quit()
+        close_pending = True
+        QTimer.singleShot(0, _close_from_signal)
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         # noinspection PyBroadException

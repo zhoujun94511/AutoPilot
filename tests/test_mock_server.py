@@ -1,5 +1,7 @@
 """阶段13.2 通用 Mock Server 中性替代回归（无外网，进程内 mock 服务）。"""
 
+import pytest
+
 import os
 import sys
 
@@ -17,7 +19,7 @@ from autopilot.keywords.context import ExecutionContext
 from autopilot.keywords.http.mock_server import get_mock_server
 
 
-def test_set_and_serve() -> bool:
+def test_set_and_serve() -> None:
     ctx = ExecutionContext()
     REGISTRY["http_cleanMock"].func(ctx)   # 清空起点
     REGISTRY["http_setMock"].func(ctx, serviceCode="order", operation="query",
@@ -29,10 +31,10 @@ def test_set_and_serve() -> bool:
     ok = (base and url.endswith("/order/query")
           and r.status_code == 200 and r.text == '{"ok":true}')
     print("setMock 登记并服务桩:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_post_mock_records() -> bool:
+def test_post_mock_records() -> None:
     ctx = ExecutionContext()
     REGISTRY["http_cleanMock"].func(ctx)
     REGISTRY["http_setMock"].func(ctx, serviceCode="pay", operation="do", httpBody="OK")
@@ -43,10 +45,10 @@ def test_post_mock_records() -> bool:
     ok = (out.get("code") == 200 and out.get("body") == "OK"
           and out.get("seen") == '{"amount":100}')   # mock 回读到请求报文
     print("post_mock 发送并回读请求报文:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_clean() -> bool:
+def test_clean() -> None:
     ctx = ExecutionContext()
     REGISTRY["http_setMock"].func(ctx, serviceCode="x", operation="y", httpBody="z")
     url = ctx.get_var("mock_last_url")
@@ -54,13 +56,11 @@ def test_clean() -> bool:
     r = httpx.get(url, timeout=5.0)
     ok = r.status_code == 404 and len(get_mock_server().stubs) == 0
     print("cleanMock 清桩:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_set_and_serve(), test_post_mock_records(), test_clean()])
-    print("\n总结:", "✅ 通用 Mock Server 全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

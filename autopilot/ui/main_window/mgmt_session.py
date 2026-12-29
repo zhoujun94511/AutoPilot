@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QEventLoop
+from PyQt6.QtCore import QEventLoop, QTimer
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from ..actions import ACTIONS, action_allowed_for_role
@@ -69,14 +69,36 @@ class MgmtSessionMixin(_Base):
 
         if not force_dialog and settings.mc_is_logged_in():
             try:
-                client, jwt = ensure_user_session(require=True)
-                try:
-                    if jwt:
-                        client.me()
-                        self._mgmt_refresh_session_ui()
-                        return True
-                finally:
-                    client.close()
+                box: dict = {}
+
+                def _probe():
+                    client, jwt = ensure_user_session(require=True, timeout=10.0)
+                    try:
+                        return bool(jwt)
+                    finally:
+                        client.close()
+
+                worker = MgmtHttpWorker(_probe, self)
+                self._mgmt_http_worker = worker
+                loop = QEventLoop(self)
+
+                def _on_probe_done(payload) -> None:
+                    box["out"] = payload
+
+                # noinspection PyUnresolvedReferences
+                worker.done.connect(_on_probe_done)
+                worker.finished.connect(loop.quit)
+                worker.finished.connect(worker.deleteLater)
+                worker.start()
+                loop.exec()
+                if self._mgmt_http_worker is worker:
+                    self._mgmt_http_worker = None
+                out = box.get("out")
+                if isinstance(out, Exception):
+                    raise out
+                if out:
+                    self._mgmt_refresh_session_ui()
+                    return True
             except _SESSION_ERRS:
                 settings.clear_mc_session()
 
@@ -105,6 +127,9 @@ class MgmtSessionMixin(_Base):
             return False
 
     def mgmt_connect_settings(self) -> None:
+        if self._mgmt_busy_http():
+            QMessageBox.information(self, "管理台连接", "已有管理台操作进行中，请稍候。")
+            return
         from ..widgets.mgmt_connect_dialog import MgmtConnectDialog  # 延迟：仅连接设置弹窗
 
         prev_server = settings.mc_server_url()
@@ -141,6 +166,10 @@ class MgmtSessionMixin(_Base):
     def mgmt_login(self, *, quiet_if_fail: bool = False, announce: bool = True) -> bool:
         """菜单「登录」：POST /api/v1/auth/login 刷新会话（后台 HTTP，不堵 UI）。"""
 
+        if self._mgmt_busy_http():
+            if not quiet_if_fail:
+                QMessageBox.information(self, "登录", "已有管理台操作进行中，请稍候。")
+            return False
         if not (settings.mc_username() and settings.mc_password()):
             return self.ensure_ide_login(force_dialog=True)
 
@@ -157,13 +186,15 @@ class MgmtSessionMixin(_Base):
 
         def on_done(payload) -> None:
             box["out"] = payload
-            loop.quit()
 
         # noinspection PyUnresolvedReferences
         worker.done.connect(on_done)
+        worker.finished.connect(loop.quit)
+        worker.finished.connect(worker.deleteLater)
         worker.start()
         loop.exec()
-        worker.wait(2000)
+        self._mgmt_http_worker = None
+        QTimer.singleShot(0, self._drain_run_status_sync)
 
         out = box.get("out")
         if isinstance(out, Exception):
@@ -197,14 +228,21 @@ class MgmtSessionMixin(_Base):
 
     def mgmt_logout(self) -> None:
         """退出登录后必须重新登录，否则退出应用。"""
+        if self._mgmt_busy_http():
+            QMessageBox.information(self, "退出登录", "已有管理台操作进行中，请稍候。")
+            return
         user = settings.mc_username() or "当前用户"
         # 登出后旧 Runner token 会话失效，一并停下避免幽灵心跳
         proc = getattr(self, "_local_runner", None)
         if proc is not None and proc.running:
             rid = proc.runner_id or "本机"
-            proc.stop()
+            if not self.mgmt_stop_local_runner_quiet():
+                return
             self.console.log(f"已随退出登录停止本机 Runner：{rid}", "管理台")
-        logout_and_clear()
+        logout_and_clear(background=True)
+        settings.clear_mc_credentials()
+        if hasattr(settings, "set_mc_org_id"):
+            settings.set_mc_org_id("")
         self.console.log(f"已退出登录：{user}", "管理台")
         self._mgmt_refresh_session_ui()
         self.hide()
@@ -215,15 +253,20 @@ class MgmtSessionMixin(_Base):
         self.raise_()
         self.activateWindow()
 
-    @staticmethod
-    def _mgmt_quit_app() -> None:
+    def _mgmt_quit_app(self) -> None:
         app = QApplication.instance()
-        if app is not None:
-            app.quit()
+        if self.close():
+            if app is not None:
+                app.quit()
+        else:
+            self.show()
 
     def _mgmt_require_user_session(self, *, purpose: str) -> bool:
         if settings.mc_is_logged_in():
             return True
+        if self._mgmt_busy_http():
+            QMessageBox.information(self, purpose, "已有管理台操作进行中，请稍候。")
+            return False
         QMessageBox.information(
             self,
             "需要登录",

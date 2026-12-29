@@ -12,16 +12,10 @@ import tempfile
 
 from lxml import etree
 
+from ..model.mapfile import map_file_stem
+
 
 RebaseReference = Callable[[str, str, str, str, str], tuple[str, bool]]
-
-
-def _map_stem(path: str) -> str:
-    name = os.path.basename(path)
-    for suffix in (".map.yaml", ".map.yml", ".map"):
-        if name.lower().endswith(suffix):
-            return name[:-len(suffix)]
-    return ""
 
 
 def rewrite_legacy_references(path: str, project_root: str, old: str, new: str,
@@ -39,7 +33,7 @@ def rewrite_legacy_references(path: str, project_root: str, old: str, new: str,
     old_source_base = os.path.dirname(source_before)
     new_source_base = os.path.dirname(path)
     is_plan = path.lower().endswith(".tp")
-    old_map, new_map = _map_stem(old), _map_stem(new)
+    old_map, new_map = map_file_stem(old), map_file_stem(new)
     map_marker = f"map::{old_map}::" if old_map and new_map and not os.path.isdir(new) else ""
     changed = False
 
@@ -100,6 +94,7 @@ def rewrite_legacy_references(path: str, project_root: str, old: str, new: str,
             value = element.text or ""
             if map_marker:
                 value = value.replace(map_marker, f"map::{new_map}::")
+                value = value.replace(f"map::{old_map}.map::", f"map::{new_map}.map::")
             if value.strip().startswith("picture::"):
                 prefix, _, image = value.partition("picture::")
                 value = prefix + "picture::" + rewrite_path(image)

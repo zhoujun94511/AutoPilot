@@ -7,11 +7,11 @@ import threading
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QThread, QTimer
+from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSlot
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMainWindow, QMessageBox, QStackedWidget
 
-from ..errors import clean_driver_err
+from ..errors import SnapshotFailure, clean_driver_err, mobile_dependency_error, web_snapshot_error
 from ..confirm import ask_local_runner_prompt, confirm
 from ..widgets.info_sheet_dialog import show_info_sheet
 from ..widgets.list_pick_dialog import list_pick_ask, pick_list_item
@@ -113,7 +113,7 @@ class DeviceMixin(_Base):
         elif not getattr(self, "_inspect_chosen", False):
             self._update_device_status()
         if android or ios:
-            self.console.log(f"设备变化：Android {android or '无'}｜iOS {ios or '无'}", "设备")
+            self.console.log(f"设备变化：Android {len(android)} 台，iOS {len(ios)} 台", "设备")
         # 占位提示随设备在/无切换
         if not (android or ios):
 
@@ -204,9 +204,12 @@ class DeviceMixin(_Base):
     def _has_mobile_device(self) -> bool:
         return self._device_lists().has_mobile()
 
-    @staticmethod
-    def _no_mobile_devices_message(*, for_mirror: bool = False) -> str:
-
+    def _no_mobile_devices_message(self, *, for_mirror: bool = False) -> str:
+        monitor = getattr(self, "_dev_monitor", None)
+        hint = monitor.android_hint if monitor is not None else ""
+        if hint:
+            retry = "处理后点击「开始」。" if for_mirror else "处理后点击「刷新快照」，也可选择 Web 检视。"
+            return f"{hint}\n{retry}"
         return no_mobile_message(for_mirror=for_mirror)
 
     def _default_inspect_platform_index(self) -> int:
@@ -323,7 +326,7 @@ class DeviceMixin(_Base):
         if action == ACTION_EXCLUDE:
             add_exclude_udids(rid, {udid})
             self.console.log(
-                f"已从本机 Runner 上报摘除 {udid}，避免与{tag}抢会话",
+                f"本机 Runner 已暂停上报所选设备，可继续{tag}。",
                 "管理台",
             )
         return True
@@ -445,8 +448,7 @@ class DeviceMixin(_Base):
         elif not self._configure_mobile_inspect(plat, title):
             return False
         self._reset_inspect_session()
-        tail = self._inspect_udid if plat in ("Android", "iOS") else self._inspect_url
-        self.console.log(f"检视目标已设置：{plat} {tail or ''}".strip(), "检视")
+        self.console.log(f"检视目标已设置：{plat}", "检视")
         self.console.log(self._dep_hint(plat), "检视")
         self._sync_device_panel_controls()
         return True
@@ -495,13 +497,6 @@ class DeviceMixin(_Base):
             self._update_device_status()
         return status, pick
 
-    @staticmethod
-    def _short_device_label(text: str, limit: int = 18) -> str:
-        t = (text or "").strip()
-        if len(t) <= limit:
-            return t or "默认"
-        return t[: limit - 1] + "…"
-
     def _update_device_status(self) -> None:
         """刷新状态栏设备 Chip（idle / detected / connected）。"""
         chip = getattr(self, "_sb_device", None)
@@ -509,13 +504,10 @@ class DeviceMixin(_Base):
             return
         if getattr(self, "_inspect_chosen", False):
             plat = getattr(self, "_inspect_platform", "") or "?"
-            tail = (getattr(self, "_inspect_udid", "") or getattr(self, "_inspect_url", "")
-                    or "默认")
-            short = self._short_device_label(tail)
             chip.set_status(
                 "connected",
-                f"{plat} · {short}",
-                f"检视已连接：{plat} {tail}\n点击查看已连接设备列表",
+                f"{plat} 已连接",
+                "点击查看已连接设备列表",
             )
             return
         android, ios = getattr(self, "_devices", ([], []))
@@ -564,8 +556,10 @@ class DeviceMixin(_Base):
         detected = self._devices_for_platform(plat)
         manual = "（手动输入…）"
         if not detected:
-
-            lines = pick_udid_unavailable_message(plat, self._device_lists())
+            monitor = getattr(self, "_dev_monitor", None)
+            hint = monitor.android_hint if plat == "Android" and monitor is not None else ""
+            lines = (f"{hint}\n处理后点击「刷新快照」。" if hint else
+                     pick_udid_unavailable_message(plat, self._device_lists()))
             QMessageBox.warning(self, "连接检视设备", lines)
             self.console.log(lines.replace("\n", " "), "检视", "WARNING")
             return False
@@ -649,16 +643,23 @@ class DeviceMixin(_Base):
         except Exception:
             pass
 
-    def _stop_our_appium(self) -> None:
-        """只停我们自己拉起的 Appium（4723），不动用户自管的服务。"""
+    def _stop_our_appium(self, port: int | None = None) -> None:
+        """只停我们自己拉起的 Appium，不动用户自管或其它设备占用的服务。"""
         srv = getattr(self, "_appium_server", None)
-        if srv is None:
-            return
-        # noinspection PyBroadException
-        try:
-            srv.stop()
-        except Exception:
-            pass
+        if srv is not None and (port is None or getattr(srv, "port", 4723) == port):
+            # noinspection PyBroadException
+            try:
+                srv.stop()
+            except Exception:
+                pass
+        if port is not None and (srv is None or getattr(srv, "port", 4723) != port):
+            # noinspection PyBroadException
+            try:
+                from ...keywords.mobile.appium_server import stop_local_appium
+
+                stop_local_appium("127.0.0.1", int(port))
+            except Exception:
+                pass
 
     def _reset_inspect_session(self, *, blocking: bool = True) -> None:
         """彻底还原检视会话：退移动端 driver+WDA 准备、退浏览器、停我们起的 Appium、清 ctx。
@@ -668,17 +669,25 @@ class DeviceMixin(_Base):
         """
         ctx = self._inspect_ctx
         old_udid = ""
+        old_port: int | None = None
         if ctx is not None:
             old_udid = str(ctx.get_var("__device_udid__") or "").strip()
+            raw_port = ctx.get_var("__appium_port__", None)
+            if raw_port not in (None, ""):
+                try:
+                    old_port = int(raw_port)
+                except (TypeError, ValueError):
+                    old_port = None
         self._inspect_ctx = None
         if hasattr(self, "inspector"):
             self.inspector.sync_cancel_btn()
+        self._release_sticky_mobile_ports(ctx)
         self._release_runner_exclude_if_unbound(old_udid)
 
         def _work() -> None:
             self._close_mobile_driver(ctx)
             self._quit_web_driver(ctx)
-            self._stop_our_appium()
+            self._stop_our_appium(old_port)
 
         if blocking or ctx is None:
             _work()
@@ -708,12 +717,20 @@ class DeviceMixin(_Base):
         非阻塞时先摘掉 ``_inspect_ctx``，避免后台 close 与下一次建会话竞态。
         """
         ctx = self._inspect_ctx
-        if not blocking:
-            self._inspect_ctx = None
+        old_port: int | None = None
+        if ctx is not None:
+            raw_port = ctx.get_var("__appium_port__", None)
+            if raw_port not in (None, ""):
+                try:
+                    old_port = int(raw_port)
+                except (TypeError, ValueError):
+                    old_port = None
+        self._inspect_ctx = None
+        self._release_sticky_mobile_ports(ctx)
 
         def _work() -> None:
             self._close_mobile_driver(ctx)
-            self._stop_our_appium()
+            self._stop_our_appium(old_port)
 
         if blocking or ctx is None:
             _work()
@@ -723,28 +740,49 @@ class DeviceMixin(_Base):
             target=_work, name="release-device-session", daemon=True
         ).start()
 
-    def _ensure_appium_server(self, log_tag: str = "检视") -> bool:
-        """确保 Appium server 就绪（Android 检视 / Mac iOS Appium 镜像控制）。"""
-        log = get_logger(log_tag)
+    def _appium_server_for_inspect(self):
+        srv = getattr(self, "_appium_server", None)
+        ctx = getattr(self, "_inspect_ctx", None)
+        raw_port = ctx.get_var("__appium_port__", None) if ctx is not None else None
+        if raw_port in (None, ""):
+            return srv
+        try:
+            target_port = int(raw_port)
+        except (TypeError, ValueError):
+            return srv
+        if srv is not None and getattr(srv, "port", None) in (None, target_port):
+            return srv
+        from ...keywords.mobile.appium_server import AppiumServer, _SERVER_POOL, _POOL_LOCK
+
+        host = getattr(srv, "host", "127.0.0.1") if srv is not None else "127.0.0.1"
+        with _POOL_LOCK:
+            pooled = _SERVER_POOL.get((host, target_port))
+            if pooled is None:
+                pooled = AppiumServer(host=host, port=target_port)
+                _SERVER_POOL[(host, target_port)] = pooled
+        return pooled
+
+    def _appium_startup_failure(self, log_tag: str) -> SnapshotFailure | None:
+        """复用当前监听或启动 Appium，保留启动失败原因。"""
+        from ...keywords.mobile.appium_server import AppiumCliMissing
+
+        srv = self._appium_server_for_inspect()
         # noinspection PyBroadException
         try:
-            if not self._appium_server.is_running():
-                from ...keywords.mobile.appium_server import resolve_appium_binary  # 延迟：仅探测本机 Appium
-                appium_bin = resolve_appium_binary()
-                log.info(
-                    "Appium 未运行，正在自动启动（127.0.0.1:4723）… bin=%s",
-                    appium_bin or "(未找到)")
-            self._appium_server.ensure_running()
-            return True
-        except RuntimeError as e:
-            log.error("Appium 不可用：%s", e)
-            return False
+            if not srv.is_running():
+                get_logger(log_tag).info("正在启动 Appium 服务")
+            srv.ensure_running()
+        except AppiumCliMissing:
+            return SnapshotFailure("未找到 Appium CLI", "在启动 IDE 的环境执行 appium --version，确认安装并加入 PATH 后重启 IDE。")
         except Exception as e:  # noqa: BLE001
-            log.error("Appium 启动异常：%s", e)
-            return False
+            return SnapshotFailure("Appium 服务启动失败", clean_driver_err(e, backend="appium_startup"))
+        return None
 
-    def _ensure_android_appium(self) -> bool:
-        return self._ensure_appium_server("检视")
+    def _ensure_appium_server(self, log_tag: str = "检视") -> bool:
+        failure = self._appium_startup_failure(log_tag)
+        if failure is not None:
+            get_logger(log_tag).error("%s。%s", failure.title, failure.detail)
+        return failure is None
 
     def _inspector_snapshot(self):
         """为检视器取 (截图png, page_source/DOM, platform)；无会话则尝试建立。"""
@@ -753,6 +791,66 @@ class DeviceMixin(_Base):
             return self._inspector_web_snapshot()
         if not self._guard_mobile_session_target("检视"):
             return None
+        handoff_guard = False
+        if plat == "iOS":
+            cd_sess = getattr(self, "_mirror_cd_session", None)
+            if cd_sess is not None:
+                cd_udid = (getattr(cd_sess, "udid", "") or "").strip()
+                target_udid = (self._inspect_udid or "").strip()
+                if not target_udid or not cd_udid or cd_udid == target_udid:
+                    handoff_guard = True
+                    self._inspect_handoff_active = True
+                    self._mirror_hevc_active = False
+                    closer = getattr(self, "_close_mirror_coredevice", None)
+                    if callable(closer):
+                        closer(background=False)
+                    else:
+                        # noinspection PyBroadException
+                        try:
+                            cd_sess.close()
+                        except Exception:
+                            pass
+                        self._mirror_cd_session = None
+                        self._mirror_cd_sink = None
+        try:
+            return self._inspector_mobile_snapshot(plat)
+        finally:
+            if handoff_guard:
+                mirror = getattr(self, "mirror", None)
+                mirror_active = bool(
+                    mirror is not None
+                    and callable(getattr(mirror, "active", None))
+                    and mirror.active()
+                )
+                if not mirror_active:
+                    self._inspect_handoff_active = False
+                elif isinstance(self, QObject):
+                    from PyQt6.QtCore import QMetaObject, Qt
+
+                    QMetaObject.invokeMethod(
+                        self,
+                        "_complete_inspect_handoff_on_ui",
+                        Qt.ConnectionType.QueuedConnection,
+                    )
+                else:
+                    self._complete_inspect_handoff_on_ui()
+
+    @pyqtSlot()
+    def _complete_inspect_handoff_on_ui(self) -> None:
+        mirror = getattr(self, "mirror", None)
+        try:
+            if mirror is not None and callable(getattr(mirror, "active", None)) and mirror.active():
+                if (
+                    getattr(self, "_inspect_ctx", None) is not None
+                    and callable(getattr(self, "_activate_mjpeg_mirror", None))
+                ):
+                    self._activate_mjpeg_mirror()
+                elif callable(getattr(self, "_handoff_to_mjpeg", None)):
+                    self._handoff_to_mjpeg("inspector handoff")
+        finally:
+            self._inspect_handoff_active = False
+
+    def _inspector_mobile_snapshot(self, plat: str):
         from ...keywords.mobile.driver import get_manager
         if self._inspect_ctx is None:
             self._inspect_ctx = ExecutionContext()
@@ -760,30 +858,65 @@ class DeviceMixin(_Base):
             self._inspect_ctx.set_var("__inspect_platform__", plat)
             backend_mode = getattr(self, "_ios_backend_mode", "auto") or "auto"
             self._inspect_ctx.set_var("__mobile_backend_mode__", backend_mode)
+            rt = self._bind_sticky_mobile_ports(
+                self._inspect_ctx, self._inspect_udid, plat
+            )
             if plat == "iOS":
                 from ...mobile import ios_bootstrap as ib  # 延迟：iOS 工具链
                 base_vars: dict = {}
                 if self._inspect_wda:
                     base_vars["__appium_caps__"] = {"wdaBundleId": self._inspect_wda}
                 if self._ios_inspector_uses_appium():
+                    wda_port = int(
+                        self._inspect_ctx.get_var("__wda_local_port__")
+                        or (rt.ports.wda_port if rt else 8100)
+                    )
+                    mjpeg_port = int(
+                        self._inspect_ctx.get_var("__mjpeg_server_port__")
+                        or (rt.ports.mjpeg_port if rt else 9100)
+                    )
                     ib.merge_appium_ios_caps(
-                        base_vars, self._inspect_udid, self._inspect_wda.strip(),
-                        backend_mode)
+                        base_vars,
+                        self._inspect_udid,
+                        self._inspect_wda.strip(),
+                        backend_mode,
+                        extra={
+                            "appium:wdaLocalPort": wda_port,
+                            "appium:mjpegServerPort": mjpeg_port,
+                        },
+                    )
+                    caps = base_vars.get("__appium_caps__")
+                    if isinstance(caps, dict):
+                        if "appium:webDriverAgentUrl" in caps:
+                            caps["appium:webDriverAgentUrl"] = f"http://127.0.0.1:{wda_port}"
+                        if "webDriverAgentUrl" in caps:
+                            caps["webDriverAgentUrl"] = f"http://127.0.0.1:{wda_port}"
+                    srv_url = getattr(getattr(self, "_appium_server", None), "url", None)
+                    default_url = (
+                        rt.appium_url if rt is not None else "http://127.0.0.1:4723"
+                    )
                     self._inspect_ctx.set_var(
-                        "__appium_server__",
-                        getattr(self._appium_server, "url", None) or "http://127.0.0.1:4723")
+                        "__appium_server__", srv_url or default_url
+                    )
                 for k, v in base_vars.items():
                     self._inspect_ctx.set_var(k, v)
             elif self._inspect_wda:
-                self._inspect_ctx.set_var("__appium_caps__", {"wdaBundleId": self._inspect_wda})
+                raw_caps = self._inspect_ctx.get_var("__appium_caps__")
+                caps = dict(raw_caps) if isinstance(raw_caps, dict) else {}
+                caps["wdaBundleId"] = self._inspect_wda
+                self._inspect_ctx.set_var("__appium_caps__", caps)
+        else:
+            self._bind_sticky_mobile_ports(
+                self._inspect_ctx, self._inspect_udid, plat
+            )
         # 协作取消：终止检视时置位，打断 IosDevicePrep 等待循环
         if hasattr(self, "inspector"):
             self._inspect_ctx.set_var(
                 "__inspect_cancel_event__", self.inspector.cancel_event)
-        if plat == "Android" and not self._ensure_android_appium():
-            return None                     # Appium 未就绪：已给友好提示，不撞 ECONNREFUSED
-        if plat == "iOS" and self._ios_inspector_uses_appium() and not self._ensure_android_appium():
-            return None
+        if plat == "Android" or (plat == "iOS" and self._ios_inspector_uses_appium()):
+            failure = self._appium_startup_failure("检视")
+            if failure is not None:
+                return failure
         mgr = get_manager(self._inspect_ctx)
         last = ""
         for attempt in range(2):            # 会话失效（terminated/not started）→ 关掉重建一次
@@ -810,6 +943,10 @@ class DeviceMixin(_Base):
                     png, xml, "ios" if plat == "iOS" else "android", backend, logical_size,
                 )
             except Exception as e:  # noqa: BLE001
+                failure = mobile_dependency_error(e, plat)
+                if failure is not None:
+                    mgr.close()
+                    return failure
                 last = clean_driver_err(e, plat, getattr(mgr, "backend", ""))
                 if attempt == 0:
                     # noinspection PyBroadException
@@ -819,52 +956,38 @@ class DeviceMixin(_Base):
                         pass
                     continue
                 break
-        get_logger("检视").error("检视取快照失败：%s", last)
-        if plat == "iOS":
-            backend = ""
-            # noinspection PyBroadException
-            try:
-                backend = getattr(get_manager(self._inspect_ctx), "backend", "")
-            except Exception:
-                pass
-            if backend == "appium":
-                get_logger("检视").warning(
-                    "iOS Appium：确认 Appium 服务、XCUITest 驱动就绪，设备已解锁并信任此电脑")
-            else:
-                get_logger("检视").warning(
-                    "iOS WDA-direct：确认设备已解锁并信任此电脑、WebDriverAgent 已安装且未过期"
-                    "（免费证书 7 天）；换机后旧转发会自动回收重建，稍候重点「刷新快照」即可")
-        else:
-            get_logger("检视").warning(
-                "确认设备已授权（USB 调试）、Appium 与 uiautomator2 驱动正常，"
-                "重连设备后再点「刷新快照」")
-        return None
+        return SnapshotFailure(f"{plat} 检视取快照失败", last)
 
     def _inspector_web_snapshot(self):
         """Web 检视：复用浏览器会话（无则新建并打开 URL）→ DOM 快照 + 截图。"""
-        from ...keywords.web.driver import get_manager as get_web_manager  # 延迟：仅 Web 检视
-        from ...inspector.web_snapshot import web_snapshot
         if self._inspect_ctx is None:
             self._inspect_ctx = ExecutionContext()
         eng = getattr(self, "_web_engine", None) or settings.web_engine()
         if eng in ("selenium", "playwright"):
             self._inspect_ctx.set_var("__web_engine__", eng)
-        mgr = get_web_manager(self._inspect_ctx)
+        browser = getattr(self, "_inspect_browser", "chrome") or "chrome"
         # noinspection PyBroadException
         try:
+            from ...keywords.web.driver import get_manager as get_web_manager
+            from ...inspector.web_snapshot import web_snapshot
+            mgr = get_web_manager(self._inspect_ctx)
             # noinspection PyBroadException
             try:
                 drv = mgr.driver()
             except Exception:
-                drv = mgr.open("", getattr(self, "_inspect_browser", "chrome") or "chrome")
+                drv = mgr.open("", browser)
                 url = getattr(self, "_inspect_url", "") or ""
                 if url and url != "https://":
-                    drv.get(url)
+                    # noinspection PyBroadException
+                    try:
+                        drv.get(url)
+                    except Exception:
+                        mgr.quit()
+                        raise
             png, payload = web_snapshot(drv)
             return png, payload, "web"
         except Exception as e:  # noqa: BLE001
-            get_logger("检视").error("Web 检视取快照失败：%s", clean_driver_err(e))
-            return None
+            return web_snapshot_error(e, eng, browser)
 
     def _ios_session_alive(self) -> bool:
         """iOS 是否已有可用自动化会话（含 Appium session 探活）。"""
@@ -1014,7 +1137,7 @@ class DeviceMixin(_Base):
         if not self._commit_mobile_target(tag="检视"):
             return
         self._reset_inspect_session()
-        self.console.log(f"检视设备已设置：{plat} {self._inspect_udid}", "检视")
+        self.console.log(f"检视设备已设置：{plat}", "检视")
         self.console.log(self._dep_hint(plat), "检视")
         self._inspect_chosen = True
         self._update_device_status()
@@ -1218,12 +1341,18 @@ class DeviceMixin(_Base):
             except Exception as ex:  # noqa: BLE001
                 return "err", str(ex)
 
-        self._ipa_install_worker = SnapshotWorker(job, self)
+        worker = SnapshotWorker(job, self)
+        self._ipa_install_worker = worker
         # noinspection PyUnresolvedReferences
-        self._ipa_install_worker.done.connect(self._on_ipa_install_done)
-        self._ipa_install_worker.start()
+        worker.done.connect(self._on_ipa_install_done)
+        # noinspection PyUnresolvedReferences
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _on_ipa_install_done(self, result) -> None:
+        worker = self.sender() if hasattr(self, "sender") else None
+        if worker is not None and worker is getattr(self, "_ipa_install_worker", None):
+            self._ipa_install_worker = None
         if not result:
             self.console.log("安装 IPA 失败（未知错误）", "设备", "ERROR")
             return

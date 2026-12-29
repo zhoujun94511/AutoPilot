@@ -202,8 +202,7 @@ def _pick_udid(
     if len(devices) == 1:
         return devices[0].udid
     udids = [d.udid for d in devices]
-    interactive = pick_device is not None and not authoring_unattended()
-    if interactive:
+    if pick_device is not None and not authoring_unattended():
         chosen = (pick_device(platform, udids) or "").strip()
         if not chosen:
             raise AuthoringError("已取消：多台设备在线，未选择编写目标设备")

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from autopilot.intent.bindings import load_binding, upsert_step_binding
+from autopilot.intent.bindings import intent_signature, load_binding, upsert_step_binding
 from autopilot.intent.heal_attr import classify_intent_failure
 from autopilot.intent import resolve as resolve_mod
 from autopilot.intent.resolve import effective_channel, resolve_candidates
@@ -141,6 +141,7 @@ def test_http_binding_cache_hit(tmp_path, monkeypatch):
         "lc-http",
         "s1",
         platform="http",
+        signature=intent_signature('custom', '', "", 'health', 'http'),
         keyword_id="http_get",
         params={"url": "/api/v1/health"},
         resolver="http_heuristic",

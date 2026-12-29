@@ -3,6 +3,8 @@
 验证由内置 adb 实现的 mobile_app_reset_saveinfo / 扩展后的 mobile_get_deviceinfo。
 """
 
+import pytest
+
 import os
 import sys
 
@@ -19,7 +21,7 @@ from autopilot.keywords.mobile import misc
 from autopilot.keywords.context import ExecutionContext
 
 
-def test_app_reset() -> bool:
+def test_app_reset() -> None:
     calls = []
     orig_shell, orig_serial = sess.adb_shell, sess._serial
     sess.adb_shell = lambda cmd, serial="", timeout=30: calls.append(cmd) or ""
@@ -31,10 +33,10 @@ def test_app_reset() -> bool:
     ok = (any("force-stop com.demo.app" in c for c in calls)
           and any("monkey -p com.demo.app" in c and "LAUNCHER" in c for c in calls))
     print("app_reset(保留数据,adb force-stop+重启):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_deviceinfo_extended() -> bool:
+def test_deviceinfo_extended() -> None:
     canned = {
         "wm size": "Physical size: 1080x2400",
         "wm density": "Physical density: 440",
@@ -56,13 +58,11 @@ def test_deviceinfo_extended() -> bool:
     ok = (res == {"a": "1080x2400"} and den == {"b": "440"}
           and abi == {"c": "arm64-v8a"} and fp == {"d": "brand/x/y:13/abc"})
     print("deviceinfo 扩展(分辨率/密度/abi/指纹):", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_app_reset(), test_deviceinfo_extended()])
-    print("\n总结:", "✅ adb 能力补齐全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

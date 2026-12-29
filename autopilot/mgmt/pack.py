@@ -10,6 +10,9 @@ import io
 import json
 import os
 import zipfile
+from pathlib import Path
+
+from ..authoring.gate import ReleaseApproval, pending_case_digest
 
 # 目录名整段跳过（任意层级）
 _SKIP_DIR_NAMES = {
@@ -127,9 +130,20 @@ def skipped_large_file_warnings(skipped: list[str]) -> list[str]:
     return lines
 
 
+_EXCLUDED_FILENAMES = frozenset({
+    "thumbs.db",
+    "desktop.ini",
+    "manifest.json",
+    "_authoring_release.json",
+    "_authoring_trace.json",
+})
+
+
 def _is_included_file(filename: str) -> bool:
     lower = filename.lower()
-    if lower.startswith(".") or lower in ("thumbs.db", "desktop.ini", "manifest.json"):
+    if lower.startswith(".") or lower in _EXCLUDED_FILENAMES:
+        return False
+    if lower.endswith(".authoring.trace.json"):
         return False
     if any(lower.endswith(s) for s in _SKIP_SUFFIXES):
         return False
@@ -145,12 +159,14 @@ def zip_project_dir(
     required_runtime_version: str = "",
     write_manifest: bool = True,
     skipped: list[str] | None = None,
+    authoring_approval: ReleaseApproval | None = None,
 ) -> bytes:
     """打包工程中远程批跑必要文件；默认写入 ArtifactManifest（manifest.json）。"""
     root = os.path.abspath(project_dir)
     if not os.path.isdir(root):
         raise FileNotFoundError(f"not a directory: {project_dir}")
-    name = (arcroot or os.path.basename(root) or "project").strip() or "project"
+    default_root = os.path.basename(root).lstrip(".") or "project"
+    name = (arcroot or default_root).strip().lstrip(".") or "project"
 
     manifest_bytes: bytes | None = None
     if write_manifest:
@@ -168,6 +184,9 @@ def zip_project_dir(
         )
         manifest_bytes = (json.dumps(man, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
+    from .entries import entry_kind
+
+    overrides: dict[str, str] = {}
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         if manifest_bytes is not None:
@@ -176,7 +195,9 @@ def zip_project_dir(
             dirnames[:] = [
                 d
                 for d in dirnames
-                if d not in _SKIP_DIR_NAMES and not d.startswith(".")
+                if d not in _SKIP_DIR_NAMES
+                and not d.startswith(".")
+                and not os.path.islink(os.path.join(dirpath, d))
             ]
             for fn in filenames:
                 if not _is_included_file(fn):
@@ -185,6 +206,8 @@ def zip_project_dir(
                 if fn.lower() == "manifest.json":
                     continue
                 full = os.path.join(dirpath, fn)
+                if os.path.islink(full):
+                    continue
                 rel = os.path.relpath(full, root).replace("\\", "/")
                 try:
                     if os.path.getsize(full) > _MAX_FILE_BYTES:
@@ -193,5 +216,21 @@ def zip_project_dir(
                         continue
                 except OSError:
                     continue
-                zf.write(full, f"{name}/{rel}")
+                if entry_kind(rel) == "case":
+                    content = Path(full).read_bytes()
+                    digest = pending_case_digest(Path(root), rel, content)
+                    if digest:
+                        if (authoring_approval is None or not authoring_approval.actor
+                                or authoring_approval.digests.get(rel) != digest):
+                            raise ValueError(f"AI 草稿尚未验证或已修改，请重新确认：{rel}")
+                        overrides[rel] = digest
+                    zf.writestr(f"{name}/{rel}", content)
+                elif rel != "_authoring_release.json":
+                    zf.write(full, f"{name}/{rel}")
+        if overrides and authoring_approval:
+            zf.writestr(f"{name}/_authoring_release.json", json.dumps({
+                "approved_by": authoring_approval.actor,
+                "approved_at": authoring_approval.approved_at,
+                "cases": overrides,
+            }, ensure_ascii=False))
     return buf.getvalue()

@@ -4,6 +4,8 @@ import os
 import sys
 import tempfile
 
+import pytest
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 # noinspection PyBroadException
@@ -129,11 +131,9 @@ def test_recorder_writes_files():
         assert os.path.isfile(os.path.join(folder, "page_source.xml"))
 
 
+def main() -> int:
+    return int(pytest.main([__file__]))
+
+
 if __name__ == "__main__":
-    test_match_rule_local_network()
-    test_decide_auto_wlan()
-    test_pick_accept_button()
-    test_wda_adapter_get_and_accept()
-    test_handler_maybe_handle_auto()
-    test_recorder_writes_files()
-    print("test_ios_alert: all passed")
+    raise SystemExit(main())

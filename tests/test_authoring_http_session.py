@@ -331,3 +331,24 @@ def test_http_session_authoring_without_assert_is_incomplete(monkeypatch):
     assert "http_get" in [step.keyword_id for step in draft.steps]
     assert draft.goal_completed is False
     assert any("断言" in w for w in draft.warnings)
+
+def test_both_http_authoring_prompts_only_publish_response_shape():
+    ctx = ExecutionContext()
+    ctx.last_http = {
+        "status": 201, "elapsed_ms": 8,
+        "url": "https://actor:SAMPLE_PASS@example.test/path?token=SAMPLE_QUERY#SAMPLE_FRAGMENT",
+        "headers": {"X-Private": "SAMPLE_HEADER", "Content-Type": "application/json; boundary=SAMPLE_BOUNDARY"},
+        "body": '{"receipt":{"name":"SAMPLE_VALUE","ids":[81570023]}}',
+    }
+    from autopilot.authoring.http_observation import public_request_url
+
+    assert public_request_url(ctx.last_http["url"]) == "https://example.test/path"
+    inputs = dict(natural_language="检查回执", platform="http", start_url=ctx.last_http["url"],
+                  elements_text=capture_http_context(ctx)["elements_text"], keyword_catalog=[])
+    for prompt in (build_authoring_prompt(**inputs, max_steps=5),
+                   build_agent_turn_prompt(**inputs, history=[{
+                       "keyword_id": "http_get", "params": {"url": ctx.last_http["url"], "bearer": "SAMPLE_HISTORY"},
+                   }], remaining_steps=5)):
+        assert "SAMPLE_" not in prompt and "81570023" not in prompt
+        assert '"status": 201' in prompt and "receipt" in prompt and "body_schema" in prompt
+        assert "application/json" in prompt and "X-Private" not in prompt

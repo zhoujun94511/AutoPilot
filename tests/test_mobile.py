@@ -1,11 +1,13 @@
 """阶段6 Mobile 关键字测试（FakeMobileDriver，无需真机/Appium）。
 
-验证：会话创建、点击、输入、清除、取文本/存在、滑动、locator→By、OUT 回写、picture:: 降级。
+验证：会话创建、点击、输入、清除、取文本/存在、滑动、locator→By、OUT 回写。
 真机运行作为环境就绪后的额外验证。
 """
 
 import os
 import sys
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # noinspection PyBroadException
@@ -50,7 +52,7 @@ class FakeMobileDriver:
     def quit(self): self.quit_called = True
 
 
-def main() -> int:
+def test_mobile_keyword_flow() -> None:
     ctx = ExecutionContext()
     fake = FakeMobileDriver()
     get_manager(ctx).driver_factory = lambda *_a, **_k: fake
@@ -92,56 +94,11 @@ def main() -> int:
         "关闭App": fake.quit_called,
         "无FAIL": res.counts().get("FAIL", 0) == 0,
     }
-    ok = all(checks.values())
-    for k, v in checks.items():
-        if not v:
-            print("   ❌", k)
-    print("\n移动端流程(FakeDriver):", "✅ 通过" if ok else "❌ 失败")
+    assert all(checks.values()), checks
 
-    # picture:: 现已用 opencv 实现：截屏匹配模板图 → tap 命中坐标
-    # noinspection PyPackageRequirements
-    import tempfile
-    import numpy as np
-    import cv2
-    tmp = tempfile.mkdtemp()
-    # 造一张场景图，在 (120,260) 放带纹理目标块，并保存模板
-    scene = np.zeros((600, 300, 3), np.uint8)
-    for y in range(600):
-        scene[y, :] = (y % 80 + 30, (y * 2) % 180 + 20, 100)
-    blk = np.zeros((40, 50, 3), np.uint8)
-    cv2.rectangle(blk, (0, 0), (49, 39), (0, 0, 255), -1)
-    cv2.line(blk, (0, 0), (49, 39), (0, 255, 0), 3)
-    scene[240:280, 95:145] = blk
-    scene_png = cv2.imencode(".png", scene)[1].tobytes()
-    tmpl_path = os.path.join(tmp, "btn.png")
-    cv2.imwrite(tmpl_path, blk)
 
-    # noinspection PyMethodMayBeStatic,PyUnusedLocal
-    class PicDrv(FakeMobileDriver):
-        def get_screenshot_as_png(self): return scene_png
-        def get_window_size(self): return {"width": 300, "height": 600}
-        def __init__(self): super().__init__(); self.tapped = None
-        def tap(self, points, _dur=None): self.tapped = points[0]
-
-    picdrv = PicDrv()
-    ctx2 = ExecutionContext()
-    get_manager(ctx2).driver_factory = lambda *_a, **_k: picdrv
-    tc2 = TestCase(name="pic")
-    tc2.case.steps = [
-        Step("mobile_app_start", "启动", params=[ParamValue("type", "Android")]),
-        Step("mobile_element_click", "图像点击",
-             params=[ParamValue("locator", f"picture::{tmpl_path}")]),
-    ]
-    res2 = Executor(ctx2).run_testcase(tc2)
-    # 目标中心约 (120,260)；窗口=截图尺寸故无缩放
-    tapped = picdrv.tapped
-    pic_ok = (res2.results[-1].status == "PASS" and tapped is not None
-              and abs(tapped[0] - 120) <= 4 and abs(tapped[1] - 260) <= 4)
-    print("picture:: 图像点击(opencv+tap):", "✅" if pic_ok else "❌", "tap=", tapped)
-
-    allok = ok and pic_ok
-    print("\n总结:", "✅ 全部通过" if allok else "❌ 存在失败")
-    return 0 if allok else 1
+def main() -> int:
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 """iOS 组件层回归（离线，不依赖 selenium）。"""
 
+import pytest
+
 import os
 import sys
 
@@ -106,7 +108,7 @@ class _FakeWdaDriver:
         return {"ip": "192.168.1.88", "version": "17.0"}
 
 
-def test_wda_lifecycle_api() -> bool:
+def test_wda_lifecycle_api() -> None:
     client = _FakeWdaClient()
     drv = _FakeWdaDriver(client)
     drv.terminate_app()
@@ -118,19 +120,19 @@ def test_wda_lifecycle_api() -> bool:
         and drv.current_package == "com.test.app"
     )
     print("WDA lifecycle API:", "OK" if ok else "FAIL", client.posts[:2])
-    return ok
+    assert ok
 
 
-def test_wda_context_api() -> bool:
+def test_wda_context_api() -> None:
     drv = _FakeWdaDriver(_FakeWdaClient("x"))
     ok = drv.contexts == ["NATIVE_APP", "WEBVIEW_1"]
     drv.switch_to.context = "WEBVIEW_1"
     ok = ok and drv.context == "WEBVIEW_1"
     print("WDA context API:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_ios_lifecycle_component() -> bool:
+def test_ios_lifecycle_component() -> None:
     from autopilot.mobile.ios.app_lifecycle import reset_app, current_bundle_id
     from autopilot.keywords.registry import KeywordError
 
@@ -151,7 +153,7 @@ def test_ios_lifecycle_component() -> bool:
     try:
         reset_app(empty, "wda")
         print("ios lifecycle no-bundle:", "FAIL (expected KeywordError)")
-        return False
+        pytest.fail('缺少 bundle id 应抛出 KeywordError')
     except KeywordError as e:
         ok2 = "bundleId" in str(e)
         print("ios lifecycle no-bundle:", "OK" if ok2 else "FAIL", str(e)[:80])
@@ -168,10 +170,10 @@ def test_ios_lifecycle_component() -> bool:
         ("/wda/apps/activate", {"bundleId": "com.from.ctx"}),
     ]
     print("ios lifecycle ctx bundle:", "OK" if ok3 else "FAIL", client2.posts)
-    return ok and ok2 and ok3
+    assert ok and ok2 and ok3
 
 
-def test_ios_press_delete_keys() -> bool:
+def test_ios_press_delete_keys() -> None:
     from autopilot.mobile.ios.keys import press_delete_keys
 
     client = _FakeWdaClient()
@@ -179,10 +181,10 @@ def test_ios_press_delete_keys() -> bool:
     press_delete_keys(drv, "wda", 3)
     ok = client.posts == [("/wda/keys", {"value": ["\ue003"]})] * 3
     print("ios press delete keys:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_ios_get_device_ip() -> bool:
+def test_ios_get_device_ip() -> None:
     from autopilot.keywords.context import ExecutionContext
     from autopilot.keywords.mobile.driver import AppiumManager
     from autopilot.keywords.mobile.session import get_device_ip
@@ -197,10 +199,10 @@ def test_ios_get_device_ip() -> bool:
     out = get_device_ip(ctx, outVar="ip")
     ok = out.get("ip") == "192.168.1.88"
     print("ios get device ip:", "OK" if ok else "FAIL", out)
-    return ok
+    assert ok
 
 
-def test_ios_context_component() -> bool:
+def test_ios_context_component() -> None:
     from autopilot.mobile.ios.context_switch import switch_context
 
     client = _FakeWdaClient("x")
@@ -209,10 +211,10 @@ def test_ios_context_component() -> bool:
     chosen = switch_context(drv, "wda", "WEB")
     ok = chosen == "WEBVIEW_com.app" and drv.get_context() == "WEBVIEW_com.app"
     print("ios context component:", "OK" if ok else "FAIL", chosen)
-    return ok
+    assert ok
 
 
-def test_ios_keys_wda() -> bool:
+def test_ios_keys_wda() -> None:
     from autopilot.mobile.ios.keys import press_physical_key
 
     client = _FakeWdaClient()
@@ -223,10 +225,10 @@ def test_ios_keys_wda() -> bool:
         ("/wda/pressButton", {"name": "home"}),
     ]
     print("ios keys wda:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_session_recovery_retry() -> bool:
+def test_session_recovery_retry() -> None:
     from autopilot.mobile.ios.session_recovery import SessionRecovery, is_session_lost_error
 
     recovered = []
@@ -236,10 +238,10 @@ def test_session_recovery_retry() -> bool:
     ok = ok and recovered == [1]
     ok = ok and not r.maybe_recover(ValueError("other"))
     print("session recovery:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_ios_webview_url() -> bool:
+def test_ios_webview_url() -> None:
     from autopilot.mobile.ios.webview import get_current_url
 
     class _D:
@@ -251,10 +253,10 @@ def test_ios_webview_url() -> bool:
 
     ok = get_current_url(_D(), "wda") == "https://example.com"
     print("ios webview url:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_ios_webview_js_click_fallback() -> bool:
+def test_ios_webview_js_click_fallback() -> None:
     from autopilot.mobile.ios.webview import js_click_element
 
     clicked = []
@@ -271,10 +273,10 @@ def test_ios_webview_js_click_fallback() -> bool:
     js_click_element(_D(), "wda", _El())
     ok = clicked == [1]
     print("ios webview js fallback:", "OK" if ok else "FAIL")
-    return ok
+    assert ok
 
 
-def test_ensure_wda_session_hook() -> bool:
+def test_ensure_wda_session_hook() -> None:
     from autopilot.mobile.ios.health import ensure_wda_session
 
     calls = []
@@ -304,10 +306,10 @@ def test_ensure_wda_session_hook() -> bool:
     ensure_wda_session(c, bundle_id="com.app")
     ok = ok and calls == ["ping", "recreate", "launch"]
     print("ensure_wda_session:", "OK" if ok else "FAIL", calls)
-    return ok
+    assert ok
 
 
-def test_ios_swipe_strategies() -> bool:
+def test_ios_swipe_strategies() -> None:
     """iOS WDA 滑屏：ScrollView swipe > dragFromToForDuration > W3C。"""
     from autopilot.mobile.ios.swipe import wda_swipe_by_ratio
 
@@ -376,10 +378,10 @@ def test_ios_swipe_strategies() -> bool:
 
     ok = bool(ok1 and ok2 and ok3 and ok4)
     print("ios swipe strategies:", "OK" if ok else "FAIL", s1, s2, s3)
-    return ok
+    assert ok
 
 
-def test_parity_skeleton() -> bool:
+def test_parity_skeleton() -> None:
     from tests.ios_parity_skeleton import (
         infra_parity_case_ids,
         validate_parity_skeleton,
@@ -394,27 +396,11 @@ def test_parity_skeleton() -> bool:
         and "ios-session-infra" in infra
     )
     print("ios parity skeleton:", "OK" if ok else "FAIL", parity_case_ids(), "infra=", infra)
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([
-        test_wda_lifecycle_api(),
-        test_wda_context_api(),
-        test_ios_lifecycle_component(),
-        test_ios_context_component(),
-        test_ios_keys_wda(),
-        test_ios_press_delete_keys(),
-        test_ios_get_device_ip(),
-        test_session_recovery_retry(),
-        test_ios_webview_url(),
-        test_ios_webview_js_click_fallback(),
-        test_ensure_wda_session_hook(),
-        test_ios_swipe_strategies(),
-        test_parity_skeleton(),
-    ])
-    print("\n总结:", "OK" if ok else "FAIL")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

@@ -20,16 +20,48 @@ MAX_STEPS_PER_TURN = 4
 
 FORBIDDEN_KEYWORD_IDS = frozenset({
     "intent_act",
-    # 数据面删除类（即便 XML 漏标 irreversible，链路 3 也不得 NL 生成）
+    # 数据面删除/修改/外部中间件与高危本地操作（即便 XML 漏标 irreversible，链路 3 也不得 NL 生成）
     "http_delete",
+    "http_get_download",
     "json_delete_json_value",
     "deleteRedisKey",
     "deleteRedisKeyWithResult",
     "deleteRedisScoredSet",
     "deleteRedisKeyFromFile",
+    "database_non_query",
+    "database_non_query_FromFile",
+    "database_executeNoneQueSQL",
+    "database_executeNoneQueSQL_HIVE",
+    "hbase_del",
+    "hbase_put",
+    "produceKafkaMsg",
+    "readKafkaMsg",
+    "readHeadTailMsg",
+    "common_excel_delRow",
+    "common_CSVFile_create",
+    "common_excel_writeCellValue",
+    "common_excel_editCellValue",
+    "common_excel_readCellValue",
+    "common_verify_file_existed",
+    "web_browser_killAll",
+    "web_browser_execute_js",
+    "installAdbkeyboard",
+    "installUtf7Ime",
+    "mobile_app_reset",
+    "mobile_app_reset_saveinfo",
+    "mobile_app_install_and_open",
+    "redis_set_RedisString",
+    "redis_set_RedisHsh",
+    "redis_set_RedisList",
+    "redis_set_RedisSet",
+    "redis_set_RedisScoredSet",
+    "http_startMockStubServer",
+    "http_setproxy",
+    "es_query_dsl",
+    "es_query_log",
 })
 
-# AUD-2026-15：链路 3 禁止扩展到 Data/SSH（前缀黑名单，与 irreversible 闸门互补）
+# AUD-2026-15 & P1-06：链路 3 禁止扩展到 Data/SSH/FTP/HBase/破坏性宿主关键字
 AUTHORING_BLOCKED_PREFIXES: tuple[str, ...] = (
     "linux_ssh_",
     "redis_",
@@ -40,19 +72,26 @@ AUTHORING_BLOCKED_PREFIXES: tuple[str, ...] = (
     "oracle_",
     "sqlserver_",
     "db_",
+    "database_",
+    "ftp_",
+    "hbase_",
     "ssh_",
+    "database_non_query",
+    "database_executeNoneQueSQL",
+    "common_excel_delRow",
+    "mobile_app_reset",
 )
 
 
 def is_authoring_blocked_keyword(keyword_id: str) -> bool:
-    """链路 3 硬禁止：intent_act、Data/SSH 前缀、显式危险 id。"""
+    """链路 3 硬禁止：intent_act、Data/SSH/FTP/Kafka 前缀、显式破坏性或本地文件高危 id。"""
     kid = (keyword_id or "").strip()
     if not kid:
         return True
     if kid in FORBIDDEN_KEYWORD_IDS:
         return True
     low = kid.lower()
-    if "sftp" in low:
+    if "sftp" in low or "kafka" in low:
         return True
     return any(kid.startswith(p) for p in AUTHORING_BLOCKED_PREFIXES)
 
@@ -196,6 +235,8 @@ class AuthoringDraft:
     goal_completed: bool = False
     #: 编写回合决策轨迹（可落盘为 _authoring_trace.json）；无则空
     decision_trace: dict[str, Any] | None = None
+    #: 敏感占位映射（仅落盘 .tc.yaml 时还原，避免 trace sidecar / nav_ledger 残留明文）
+    secret_map: dict[str, str] = field(default_factory=dict, repr=False)
 
     def to_step_dicts(self) -> list[dict[str, Any]]:
         return [s.to_dict() for s in self.steps]

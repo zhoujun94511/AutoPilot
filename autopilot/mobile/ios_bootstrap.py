@@ -14,16 +14,22 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shlex
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zipfile
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Optional, Collection
+from typing import Callable, Optional, Collection, Sequence
 
+from ..runtime.safe_zip import safe_extractall
 from ..runtime.subproc import popen as popen_hidden, run as run_hidden
 from ._paths import REPO_ROOT as _REPO_ROOT
 from .ios_ports import DEFAULT_MJPEG_PORT, DEFAULT_TUNNEL_INFO_PORT, DEFAULT_WDA_PORT
@@ -32,6 +38,7 @@ DEVIMAGE_DIR = _IOS_RES / "devimages"
 
 # go-ios 用户态隧道 agent 环境（免管理员，来自社区实践）
 AGENT_ENV = {"ENABLE_GO_IOS_AGENT": "user"}
+_GOIOS_RESOLVE_LOCK = threading.Lock()
 
 
 def _os_subdir() -> str:
@@ -40,18 +47,79 @@ def _os_subdir() -> str:
         platform.system(), platform.system().lower())
 
 
+def _goios_usable(path: Path | None) -> bool:
+    """候选必须真能执行，避免接受错架构/损坏的同名文件。"""
+    if path is None or not path.is_file():
+        return False
+    try:
+        completed = run_hidden(
+            [str(path), "version"],
+            capture_output=True,
+            timeout=10,
+        )
+        return completed.returncode == 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def _find_goios_executable(root: Path, exe: str) -> Path | None:
+    if not root.is_dir():
+        return None
+    names = (exe, "ios", "ios.exe", "go-ios", "go-ios.exe")
+    files = {p.name.lower(): p for p in root.rglob("*") if p.is_file()}
+    for name in names:
+        hit = files.get(name.lower())
+        if hit is not None:
+            return hit
+    return None
+
+
+def _extract_goios_zip(os_key: str, exe: str) -> Path | None:
+    """从随仓 zip 安全解压到 runpath；不修改源码资源目录。"""
+    archive = _IOS_RES / "utils" / f"go-ios-{os_key}.zip"
+    if not archive.is_file():
+        return None
+    target = _IOS_RES / "runpath" / os_key
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            safe_extractall(zf, target)
+    except (OSError, zipfile.BadZipFile, RuntimeError, ValueError):
+        return None
+    found = _find_goios_executable(target, exe)
+    if found is not None and os.name != "nt":
+        try:
+            found.chmod(found.stat().st_mode | stat.S_IEXEC)
+        except OSError:
+            pass
+    return found
+
+
 def resolve_go_ios() -> Optional[Path]:
-    """定位内置 go-ios 二进制（resources/re_go_ios/executable/<os>/ios[.exe]）。"""
+    """定位内置或 PATH 上的 go-ios 二进制（支持自动解包 utils/go-ios-<os>.zip）。"""
+    os_key = _os_subdir()
     exe = "ios.exe" if platform.system() == "Windows" else "ios"
-    candidate = _IOS_RES / "executable" / _os_subdir() / exe
-    if candidate.exists():
-        return candidate
-    # 回退：在 executable 下递归找
-    base = _IOS_RES / "executable"
-    if base.exists():
-        for c in base.rglob(exe):
-            if c.is_file():
-                return c
+    with _GOIOS_RESOLVE_LOCK:
+        bundled = _find_goios_executable(_IOS_RES / "executable" / os_key, exe)
+        if _goios_usable(bundled):
+            return bundled
+        base = _IOS_RES / "executable"
+        if base.is_dir():
+            for c in base.rglob(exe):
+                if c.is_file() and _goios_usable(c):
+                    return c
+
+        extracted = _find_goios_executable(_IOS_RES / "runpath" / os_key, exe)
+        if not _goios_usable(extracted):
+            extracted = _extract_goios_zip(os_key, exe)
+        if _goios_usable(extracted):
+            return extracted
+
+        for name in (exe, "ios", "ios.exe", "go-ios", "go-ios.exe"):
+            system = shutil.which(name)
+            candidate = Path(system) if system else None
+            if _goios_usable(candidate):
+                return candidate
     return None
 
 
@@ -246,9 +314,22 @@ def pmd3_forward_device_flag(python_exe: str = "") -> str:
     """``usbmux forward`` 选设备的参数名：新版 pymobiledevice3 用 ``--serial``。
 
     4.x 起 ``--udid`` 被移除，误传会直接 exit 2 —— 表现是「转发没起来 / WDA
-    /status 未就绪」，很难定位。这里读 ``-h`` 现场确认，取不到时按新版兜底。
+    /status 未就绪」，很难定位。同解释器优先读包元数据零子进程判定，取不到再读 ``-h``。
     """
     py = python_exe or sys.executable
+    if not python_exe or os.path.normcase(os.path.abspath(py)) == os.path.normcase(
+        os.path.abspath(sys.executable)
+    ):
+        # noinspection PyBroadException
+        try:
+            from importlib.metadata import version as _pkg_version
+
+            raw_ver = (_pkg_version("pymobiledevice3") or "").strip()
+            major_str = raw_ver.split(".", 1)[0]
+            if major_str.isdigit():
+                return "--serial" if int(major_str) >= 4 else "--udid"
+        except Exception:
+            pass
     # noinspection PyBroadException
     try:
         # 禁止 text=True：Windows GBK 控制台下非法字节会在 _readerthread 崩掉
@@ -600,6 +681,9 @@ def mjpeg_alive(port: int = DEFAULT_MJPEG_PORT, timeout: float = 3.0) -> bool:
         return False
 
 
+_STANDALONE_FORWARD_PROCS: dict[int, subprocess.Popen] = {}
+
+
 def ensure_mjpeg_ready(
     udid: str,
     mjpeg_port: int = DEFAULT_MJPEG_PORT,
@@ -613,8 +697,17 @@ def ensure_mjpeg_ready(
     if prep is not None:
         prep.ensure_forward_port(mjpeg_port, timeout=timeout)
     elif udid and not is_port_listening(mjpeg_port):
+        old = _STANDALONE_FORWARD_PROCS.pop(int(mjpeg_port), None)
+        if old is not None and old.poll() is None:
+            # noinspection PyBroadException
+            try:
+                old.terminate()
+            except Exception:
+                pass
         cmd = pmd3_forward_cmd(mjpeg_port, mjpeg_port, udid=udid)
-        popen_hidden(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _STANDALONE_FORWARD_PROCS[int(mjpeg_port)] = popen_hidden(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if mjpeg_alive(mjpeg_port, timeout=1.0):
@@ -623,15 +716,29 @@ def ensure_mjpeg_ready(
     return mjpeg_alive(mjpeg_port, timeout=min(3.0, timeout))
 
 
-def cmdline_matches_tunnel(joined_lower: str, info_port: int | None) -> bool:
-    """判断 cmdline 是否为本机 go-ios tunnel（可限定 tunnel-info-port）。"""
-    if "tunnel" not in joined_lower:
+def cmdline_matches_tunnel(joined_lower: str | Sequence[str], info_port: int | None) -> bool:
+    """匹配 go-ios tunnel 的实际参数；兼容旧的命令行字符串调用。"""
+    if isinstance(joined_lower, str):
+        try:
+            args = shlex.split(joined_lower)
+        except ValueError:
+            return False
+    else:
+        args = list(joined_lower)
+    if "--" in args:
+        args = args[:args.index("--")]
+    if "tunnel" not in args:
         return False
     if info_port is None:
         return True
-    if "tunnel-info-port" not in joined_lower:
-        return False
-    return str(int(info_port)) in joined_lower
+    ports = set()
+    for index, token in enumerate(args):
+        option, separator, value = token.partition("=")
+        if option == "--tunnel-info-port":
+            if not separator:
+                value = args[index + 1] if index + 1 < len(args) else ""
+            ports.add(value)
+    return ports == {str(int(info_port))}
 
 
 def pid_looks_like_ios_tool(pid: int) -> bool:
@@ -645,6 +752,54 @@ def pid_looks_like_ios_tool(pid: int) -> bool:
         return any(m in joined for m in _IOS_TOOL_MARKERS)
     except Exception:
         return False
+
+
+def _psutil_net_connections(*, timeout: float = 8.0):
+    """``net_connections`` 在 Windows 上可能长时间阻塞；超时则当本轮无监听。"""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    box: list = []
+    done = threading.Event()
+
+    def _scan() -> None:
+        try:
+            box.append(list(psutil.net_connections(kind="inet")))
+        except (psutil.Error, OSError):
+            box.append([])
+        finally:
+            done.set()
+
+    threading.Thread(target=_scan, name="psutil-net-conns", daemon=True).start()
+    if not done.wait(max(0.5, float(timeout))):
+        return []
+    return list(box[0]) if box else []
+
+
+def _goios_name_matches(proc_name: str, exe_base: str) -> bool:
+    name = (proc_name or "").lower()
+    base = (exe_base or "").lower()
+    if not name or not base:
+        return False
+    stem = Path(base).stem.lower()
+    return base in name or (bool(stem) and stem in name)
+
+
+def _iter_goios_tunnel_procs(exe_base: str):
+    import psutil
+
+    for proc in psutil.process_iter(["pid", "name"]):
+        name = str((proc.info or {}).get("name") or "")
+        if not _goios_name_matches(name, exe_base):
+            continue
+        try:
+            cmdline = list(proc.cmdline() or [])
+        except (psutil.Error, OSError, TypeError):
+            continue
+        if not cmdline:
+            continue
+        yield proc, cmdline
 
 
 def kill_goios_tunnel_agents(
@@ -665,25 +820,21 @@ def kill_goios_tunnel_agents(
     owned = set(int(p) for p in owned_pids) if owned_pids is not None else None
     # noinspection PyBroadException
     try:
-        import psutil
-        for proc in psutil.process_iter(["pid", "cmdline"]):
-            cmdline = proc.info.get("cmdline") or []
-            if not cmdline:
-                continue
+        for proc, cmdline in _iter_goios_tunnel_procs(exe_base):
             joined = " ".join(str(x) for x in cmdline).lower()
             if exe_base not in joined:
                 continue
-            if not cmdline_matches_tunnel(joined, info_port):
+            if not cmdline_matches_tunnel(cmdline, info_port):
                 continue
-            pid = proc.info.get("pid")
+            pid = int((proc.info or {}).get("pid") or proc.pid or 0)
             if not pid:
                 continue
-            if owned is not None and int(pid) not in owned:
+            if owned is not None and pid not in owned:
                 continue
             # noinspection PyBroadException
             try:
-                psutil.Process(pid).kill()
-                killed.append(int(pid))
+                proc.kill()
+                killed.append(pid)
             except Exception:
                 pass
     except Exception:
@@ -691,11 +842,34 @@ def kill_goios_tunnel_agents(
     return killed
 
 
+def other_goios_tunnel_running(*, exclude_info_port: int | None = None) -> bool:
+    """是否还有「其他」go-ios tunnel/agent 进程（用于决定能否安全回收 60105）。"""
+    exe = resolve_go_ios()
+    if exe is None:
+        return False
+    exe_base = exe.name.lower()
+    # noinspection PyBroadException
+    try:
+        for _proc, cmdline in _iter_goios_tunnel_procs(exe_base):
+            joined = " ".join(str(x) for x in cmdline).lower()
+            if exe_base not in joined or not cmdline_matches_tunnel(cmdline, None):
+                continue
+            if exclude_info_port is not None and cmdline_matches_tunnel(
+                cmdline, exclude_info_port
+            ):
+                continue
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def reclaim_stale_local_ios_prep(
     *,
     info_port: int = DEFAULT_TUNNEL_INFO_PORT,
     wda_port: int = DEFAULT_WDA_PORT,
     mjpeg_port: int = DEFAULT_MJPEG_PORT,
+    reclaim_default_agent: bool = True,
     log: Optional[Callable[[str], None]] = None,
 ) -> tuple[list[int], list[int]]:
     """启动或新会话前回收异常退出残留的隧道/端口。
@@ -706,7 +880,10 @@ def reclaim_stale_local_ios_prep(
     _log = log or (lambda _m: None)
     tunnel_pids = kill_goios_tunnel_agents(info_port=info_port)
     port_pids: list[int] = []
-    for p in (info_port, wda_port, mjpeg_port, _GOIOS_DEFAULT_AGENT_PORT):
+    ports = [info_port, wda_port, mjpeg_port]
+    if reclaim_default_agent:
+        ports.append(_GOIOS_DEFAULT_AGENT_PORT)
+    for p in ports:
         port_pids.extend(kill_listeners(p, tool_only=True))
     if tunnel_pids or port_pids:
         _log(
@@ -731,7 +908,7 @@ def kill_listeners(
     # noinspection PyBroadException
     try:
         import psutil  # 随 pymobiledevice3 传递依赖可用
-        for c in psutil.net_connections(kind="inet"):
+        for c in _psutil_net_connections():
             if not (c.laddr and c.laddr.port == port
                     and c.status == psutil.CONN_LISTEN and c.pid):
                 continue
@@ -782,6 +959,7 @@ class IosDevicePrep:
         self._wda_log: Optional[str] = None    # runwda 输出日志临时文件路径（ensure_wda 填）
         self._forward_log: Optional[str] = None  # usbmux forward 输出（ensure_forward_port 填）
         self._image_error: str = ""            # ensure_image 失败时的末行诊断
+        self._image_ready: bool = False
 
     def _check_cancel(self) -> None:
         ev = self.cancel_event
@@ -812,7 +990,7 @@ class IosDevicePrep:
                           timeout=timeout, env={**os.environ, **AGENT_ENV})
 
     def reclaim(self, *, hard: bool = False) -> None:
-        ports = {self.info_port, _GOIOS_DEFAULT_AGENT_PORT}
+        ports = {self.info_port}
         owned = self._owned_pids()
         if hard:
             for proc in list(self._procs):
@@ -825,6 +1003,8 @@ class IosDevicePrep:
             # 只杀本会话 info_port 的 tunnel，勿扫全机
             kill_goios_tunnel_agents(info_port=self.info_port)
             ports |= {self.wda_port, self.mjpeg_port}
+        if not other_goios_tunnel_running(exclude_info_port=self.info_port):
+            ports.add(_GOIOS_DEFAULT_AGENT_PORT)
         for p in ports:
             if is_port_listening(p):
                 # 优先杀本会话登记 pid；否则仅杀本工具链监听者
@@ -855,7 +1035,9 @@ class IosDevicePrep:
             return True
         else:
             self.reclaim()
-        self._procs.append(_spawn(tunnel_cmd(self.info_port), use_agent=True))
+        proc = _spawn(tunnel_cmd(self.info_port), use_agent=True)
+        if proc is not None:
+            self._procs.append(proc)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._check_cancel()
@@ -953,50 +1135,79 @@ class IosDevicePrep:
         切勿先硬挂不匹配的旧 DDI（会 findIdentity 失败，且掩盖 auto 下载路径）。
         """
         self._image_error = ""
-        if self._image_already_mounted():
+        if self._image_ready or self._image_already_mounted():
+            self._image_ready = True
             return True
 
         ids = query_personalization_ids(self.udid)
         all_dirs = list_local_ddi_restore_dirs()
+        last_err = ""
         if ids:
             chip, board = ids
             matched = [p for p in all_dirs if ddi_identity_matches(p, chip, board)]
             self.log(
                 f"  DDI：ChipID=0x{chip:x} BoardId=0x{board:x}，"
                 f"本地匹配 {len(matched)}/{len(all_dirs)}")
+            for restore in matched:
+                # noinspection PyBroadException
+                try:
+                    r = self._goios(
+                        ["image", "mount", "--path", str(restore), "--udid", self.udid],
+                        timeout=120)
+                except Exception as e:  # noqa: BLE001
+                    last_err = str(e)
+                    continue
+                out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace")
+                low = out.lower()
+                if "success mounting" in low or ("already" in low and "mounted" in low):
+                    self._image_ready = True
+                    return True
+                if out.strip():
+                    last_err = out.strip().splitlines()[-1]
         else:
-            # 读不到个性化标识时仍尝试本地全部，再走在线
-            matched = list(all_dirs)
-            self.log(f"  DDI：未能读取 ChipID，将尝试本地 {len(matched)} 个后在线下载")
+            self.log("  DDI：未能读取 ChipID，跳过本地硬挂，走 pymobiledevice3 auto-mount")
 
-        last_err = ""
-        for restore in matched:
-            # noinspection PyBroadException
-            try:
-                r = self._goios(
-                    ["image", "mount", "--path", str(restore), "--udid", self.udid],
-                    timeout=120)
-            except Exception as e:  # noqa: BLE001
-                last_err = str(e)
-                continue
-            out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace")
-            low = out.lower()
-            if "success mounting" in low or ("already" in low and "mounted" in low):
+        # 禁止 --userspace（另起 RSD 会打坏 go-ios 隧道，导致 runwda 报 broken pipe）
+        self.log("  pymobiledevice3 mounter auto-mount（无 --userspace）…")
+        # noinspection PyBroadException
+        try:
+            r = run_hidden(
+                [sys.executable, "-m", "pymobiledevice3", "mounter", "auto-mount",
+                 "--udid", self.udid],
+                capture_output=True, timeout=180)
+            blob = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace")
+            low = blob.lower()
+            if r.returncode == 0 or "already" in low or "mounted successfully" in low:
+                self.log("  pymobiledevice3 auto-mount 成功")
+                self._image_ready = True
                 return True
-            if out.strip():
-                last_err = out.strip().splitlines()[-1]
+            if blob.strip():
+                last_err = blob.strip().splitlines()[-1]
+                self.log(f"  auto-mount 未成功：{last_err[:160]}")
+        except Exception as e:  # noqa: BLE001
+            last_err = str(e)
+            self.log(f"  auto-mount 异常：{last_err[:160]}")
 
-        # 在线：go-ios image auto（下载到 basedir 并挂载；需可访问 Apple 相关源）
-        self.log("  本地无匹配镜像，尝试 go-ios image auto 在线下载并挂载…")
+        # 兜底：go-ios image auto
+        self.log("  回退 go-ios image auto…")
         # noinspection PyBroadException
         try:
             r = self._goios(
                 ["image", "auto", f"--basedir={DEVIMAGE_DIR}", "--udid", self.udid],
-                timeout=300)
+                timeout=180)
             out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace")
             low = out.lower()
-            if "success mounting" in low or ("already" in low and "mounted" in low):
+            if (
+                "could not find identity" not in low
+                and "failed to find identity" not in low
+                and '"err":' not in low
+                and (
+                    "success mounting" in low
+                    or ("already" in low and "mounted" in low)
+                )
+            ):
                 self.log("  image auto 成功")
+                self._image_ready = True
                 return True
             if out.strip():
                 last_err = out.strip().splitlines()[-1]
@@ -1005,40 +1216,22 @@ class IosDevicePrep:
             last_err = str(e)
             self.log(f"  image auto 异常：{last_err[:160]}")
 
-        # 兜底：pymobiledevice3（隧道已在 prepare 中拉起时可走 --userspace）
-        self.log("  尝试 pymobiledevice3 mounter auto-mount…")
-        # noinspection PyBroadException
-        try:
-            r = run_hidden(
-                [sys.executable, "-m", "pymobiledevice3", "mounter", "auto-mount",
-                 "--udid", self.udid, "--userspace"],
-                capture_output=True, timeout=300)
-            out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace")
-            if r.returncode == 0:
-                self.log("  pymobiledevice3 auto-mount 成功")
-                return True
-            if out.strip():
-                last_err = out.strip().splitlines()[-1]
-                self.log(f"  auto-mount 未成功：{last_err[:160]}")
-        except Exception as e:  # noqa: BLE001
-            last_err = str(e)
-            self.log(f"  auto-mount 异常：{last_err[:160]}")
-
         self._image_error = last_err
         return False
 
     def ensure_wda(self, warmup: float = 16) -> bool:
         # runwda 输出写临时日志，失败时可读出原因（签名/信任/设备锁/隧道）
-        self._wda_log = tempfile.NamedTemporaryFile(
-            prefix="autopilot_runwda_", suffix=".log", delete=False).name
         env = {**os.environ, **AGENT_ENV}
         cmd = runwda_cmd(self.wda_bundle, udid=self.udid,
                          env={"USE_PORT": self.wda_port,
                               "MJPEG_SERVER_PORT": self.mjpeg_port})
         # noinspection PyBroadException
         try:
-            lf = open(self._wda_log, "wb")
-            proc = popen_hidden(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+            if self._wda_log is None:
+                with tempfile.NamedTemporaryFile(prefix="autopilot_runwda_", suffix=".log", delete=False) as log:
+                    self._wda_log = log.name
+            with open(self._wda_log, "wb") as log:
+                proc = popen_hidden(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
         except Exception:
             return False
         self._procs.append(proc)
@@ -1049,7 +1242,12 @@ class IosDevicePrep:
         return self._log_tail(getattr(self, "_wda_log", ""), n)
 
     def forward_log_tail(self, n: int = 6) -> str:
-        return self._log_tail(getattr(self, "_forward_log", ""), n)
+        path = getattr(self, "_forward_log", "") or ""
+        if not path:
+            return ""
+        if not os.path.exists(path):
+            return str(path)
+        return self._log_tail(path, n)
 
     @staticmethod
     def _log_tail(path: str, n: int = 6) -> str:
@@ -1068,20 +1266,25 @@ class IosDevicePrep:
     def ensure_forward_port(self, port: int, timeout: float = 10) -> bool:
         self._check_cancel()
         cmd = pmd3_forward_cmd(port, port, udid=self.udid)
-        # 转发进程退出码/stderr 要留痕：参数不兼容时否则只表现为 /status 不通
-        self._forward_log = self._forward_log or tempfile.NamedTemporaryFile(
-            prefix="autopilot_forward_", suffix=".log", delete=False).name
-        try:
-            lf = open(self._forward_log, "ab")
-        except OSError:
-            lf = subprocess.DEVNULL
-        self._procs.append(popen_hidden(cmd, stdout=lf, stderr=subprocess.STDOUT))
+        proc = popen_hidden(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._procs.append(proc)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._check_cancel()
+            if proc.poll() is not None:
+                self._forward_log = (
+                    f"pymobiledevice3 usbmux forward 提前退出 "
+                    f"(code={proc.returncode}) port={port} udid={self.udid}"
+                )
+                return False
             if is_port_listening(port):
                 return True
             self._sleep(1)
+        if proc.poll() is not None:
+            self._forward_log = (
+                f"pymobiledevice3 usbmux forward 提前退出 "
+                f"(code={proc.returncode}) port={port} udid={self.udid}"
+            )
         return is_port_listening(port)
 
     def wait_status(self, timeout: float = 90) -> bool:
@@ -1134,6 +1337,14 @@ class IosDevicePrep:
             self.log("无可复用 WDA → 硬回收残留隧道/端口后重建…")
         self.reclaim(hard=True)
         self._sleep(3 if force_tunnel_rebuild else 1)
+        try:
+            return self._prepare_fresh(force_tunnel_rebuild=force_tunnel_rebuild)
+        except BaseException:
+            if self._procs:
+                self.stop()
+            raise
+
+    def _prepare_fresh(self, *, force_tunnel_rebuild: bool = False) -> str:
         self.log("启动用户态隧道(--userspace)…")
         tunnel_timeout = 60.0 if force_tunnel_rebuild else 45.0
         if not self.ensure_tunnel(timeout=tunnel_timeout, force=True):
@@ -1226,18 +1437,41 @@ class IosDevicePrep:
         return f"http://127.0.0.1:{self.mjpeg_port}"
 
     def stop(self) -> None:
-        for p in self._procs:
+        procs = self._procs[:]
+        for p in procs:
+            if p is None:
+                continue
             # noinspection PyBroadException
             try:
-                p.terminate()
+                if p.poll() is None:
+                    p.terminate()
             except Exception:
                 pass
         owned = self._owned_pids()
         self._procs.clear()
-        # terminate 不保证立刻释放端口（pmd3 forward 子进程可能滞留）→ 强制回收，
-        # 否则 WDA/MJPEG 残留为「陈旧转发」，下次连接还得靠探活兜底重建。
-        for port in (self.wda_port, self.mjpeg_port):
+        kill_goios_tunnel_agents(info_port=self.info_port, owned_pids=owned or None)
+        kill_goios_tunnel_agents(info_port=self.info_port)
+        ports = {self.info_port, self.wda_port, self.mjpeg_port}
+        if not other_goios_tunnel_running(exclude_info_port=self.info_port):
+            ports.add(_GOIOS_DEFAULT_AGENT_PORT)
+        for port in ports:
             if is_port_listening(port):
                 kill_listeners(port, owned_pids=owned or None, tool_only=True)
                 if is_port_listening(port):
                     kill_listeners(port, tool_only=True)
+        deadline = time.monotonic() + 2.0
+        for proc in procs:
+            if proc is None:
+                continue
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if self._wda_log:
+            try:
+                Path(self._wda_log).unlink(missing_ok=True)
+            except OSError as exc:
+                self.log(f"临时日志暂未清理：{exc}")
+            else:
+                self._wda_log = None
+        self._forward_log = None

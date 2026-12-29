@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import os
 import sys
 from unittest.mock import MagicMock, patch
@@ -18,7 +20,7 @@ from autopilot.keywords.context import ExecutionContext
 from autopilot.keywords.mobile.session import appium_stop
 
 
-def test_appium_stop_runs_in_parallel() -> bool:
+def test_appium_stop_runs_in_parallel() -> None:
     ctx = ExecutionContext()
     ctx.set_var("__parallel_device_udids__", ["U1", "U2"])
     mgr = MagicMock()
@@ -26,10 +28,10 @@ def test_appium_stop_runs_in_parallel() -> bool:
         appium_stop(ctx)
     ok = mgr.stop_server.call_count == 1
     print("并行仍执行 appium_stop（本设备端口）:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_appium_stop_runs_when_serial() -> bool:
+def test_appium_stop_runs_when_serial() -> None:
     ctx = ExecutionContext()
     ctx.set_var("__parallel_device_udids__", ["U1"])
     mgr = MagicMock()
@@ -37,13 +39,11 @@ def test_appium_stop_runs_when_serial() -> bool:
         appium_stop(ctx)
     ok = mgr.stop_server.call_count == 1
     print("串行执行 appium_stop:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
 def main() -> int:
-    ok = all([test_appium_stop_runs_in_parallel(), test_appium_stop_runs_when_serial()])
-    print("\n总结:", "✅ appium_stop 设备级隔离全绿" if ok else "❌ 存在失败")
-    return 0 if ok else 1
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

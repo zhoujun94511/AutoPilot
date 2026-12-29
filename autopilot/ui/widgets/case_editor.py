@@ -120,6 +120,7 @@ class CaseEditor(QTableWidget):
         self._catalog: Optional[KeywordCatalog] = None   # 解析关键字 id→中文名（与关键字库一致）
         self._default_platform: str = ""   # 工程默认平台（用例未标 platform 时用于参数列/显隐）
         self._rows: list[_RowRef] = []
+        self._breakpoints: set[int] = set()
         self._rendering = False  # 渲染期间忽略 itemChanged，避免回写抖动
         self._undo: list = []        # 撤销栈（整文档深拷贝快照）
         self._redo: list = []
@@ -226,8 +227,35 @@ class CaseEditor(QTableWidget):
         self._render(select_node=ref.node)
         return True
 
+    # ---- 断点 ----
+    def toggle_breakpoint(self, index: int) -> bool:
+        """切换指定步骤行（0-based）的断点状态；返回切换后是否启用断点。"""
+        if index < 0:
+            return False
+        if index in self._breakpoints:
+            self._breakpoints.remove(index)
+            active = False
+        else:
+            self._breakpoints.add(index)
+            active = True
+        if self._case is not None:
+            self._render(select_node=self.selected_node())
+        return active
+
+    def breakpoints(self) -> set[int]:
+        """返回当前已启用的断点行索引集合副本。"""
+        return set(self._breakpoints)
+
+    def clear_breakpoints(self) -> None:
+        """清空所有断点。"""
+        self._breakpoints.clear()
+        if self._case is not None:
+            self._render(select_node=self.selected_node())
+
     # ---- 渲染 ----
     def show_case(self, tc: TestCase) -> None:
+        if tc is not self._case:
+            self._breakpoints.clear()
         self._case = tc
         self._render()
 
@@ -290,7 +318,9 @@ class CaseEditor(QTableWidget):
         ro_flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         shell_label = "" if shell == "case" else shell   # 主体 case 留空，仅前置/后置/异常显示
         disabled = getattr(node, "is_run", True) is False   # 禁用步骤：整行灰显 + 前缀标记
-        kw_cell = ("    " * depth) + ("⊘ " if disabled else "") + label
+        has_bp = row in self._breakpoints
+        bp_prefix = "● " if has_bp else ""
+        kw_cell = ("    " * depth) + bp_prefix + ("⊘ " if disabled else "") + label
         cells = (kw_cell, params, desc, remark, shell_label)
         for col, text in enumerate(cells):
             item = QTableWidgetItem(text)
@@ -301,8 +331,15 @@ class CaseEditor(QTableWidget):
             if disabled:
                 item.setForeground(self._row_color("disabled"))
                 f = item.font(); f.setItalic(True); item.setFont(f)
-            elif col == _COL_KEYWORD and kid:
-                item.setToolTip(f"关键字 ID：{kid}")   # 悬停看原始 id（参数名/逻辑不变）
+                if col == _COL_KEYWORD and has_bp:
+                    item.setToolTip("● 断点已启用（步骤已禁用）")
+            elif col == _COL_KEYWORD and (kid or has_bp):
+                tips = []
+                if has_bp:
+                    tips.append("● 断点已启用")
+                if kid:
+                    tips.append(f"关键字 ID：{kid}")
+                item.setToolTip("\n".join(tips))   # 悬停看断点状态与原始 id
             elif col == _COL_PARAMS:
                 item.setForeground(self._row_color("muted"))
                 item.setToolTip((params + "\n\n" if params else "") + "单击或双击编辑参数（在右侧「参数」面板）")
@@ -743,8 +780,11 @@ class CaseEditor(QTableWidget):
                     text = kw_item.text()
                     stripped = text.lstrip()
                     indent = text[: len(text) - len(stripped)]
+                    if stripped.startswith("● "):
+                        stripped = stripped[2:]
                     disabled = stripped.startswith("⊘ ")
-                    kw_item.setText(indent + ("⊘ " if disabled else "") + label)
+                    bp_prefix = "● " if row in self._breakpoints else ""
+                    kw_item.setText(indent + bp_prefix + ("⊘ " if disabled else "") + label)
                 self.item(row, _COL_DESC).setText(self._step_description(node))
                 self.item(row, _COL_REMARK).setText(getattr(node, "remark", "") or "")
                 self.item(row, _COL_PARAMS).setText(params)

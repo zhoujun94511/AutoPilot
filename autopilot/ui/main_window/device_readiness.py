@@ -126,7 +126,7 @@ def validate_mobile_target(
             "请插入真机并完成授权，或重新选择检视平台。"
         )
     if resolved and resolved not in detected:
-        return False, f"检视目标 {plat} · {resolved} 已不在线，请重新选择设备。"
+        return False, f"所选 {plat} 设备已不在线，请重新选择设备。"
     if not resolved and len(detected) > 1:
         return False, f"检测到多台 {plat} 设备，请指定具体 UDID。"
     return True, ""

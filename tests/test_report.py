@@ -3,6 +3,8 @@
 验证：目录用例发现、批量执行聚合、HTML 报告生成（自包含、含汇总与步骤明细、环境信息、时间戳路径）。
 """
 
+import pytest
+
 import os
 import re
 import sys
@@ -21,9 +23,10 @@ from autopilot.report import write_report, render_report, default_report_path, R
 SAMPLE_DIR = os.path.join(os.path.dirname(__file__), "sample")
 
 
-def test_report_loopindex_and_screenshot() -> bool:
+def test_report_loopindex_and_screenshot() -> None:
     """报告增强：数据驱动步骤显示轮次(loop_index)，失败步骤内嵌 base64 截图。"""
     import base64
+    from lxml.html import fromstring
     from autopilot.engine.executor import RunResult, StepResult
     from autopilot.engine.suite import SuiteResult
 
@@ -40,9 +43,16 @@ def test_report_loopindex_and_screenshot() -> bool:
         generated_at="t",
         meta=ReportMeta(project_dir="/proj", suite_name="s", fault_strategy="continue"),
     )
-    ok = ("轮次" in html
-          and ">1<" in html and ">2<" in html
-          and f"data:image/png;base64,{png_b64}" in html
+    (steps_table,) = fromstring(html).xpath("//table[thead/tr/th[normalize-space()='轮次']]")
+    headers = [th.text_content().strip() for th in steps_table.xpath("thead/tr/th")]
+    comment_column = headers.index("说明")
+    loop_column = headers.index("轮次")
+    step_rounds = []
+    for row in steps_table.xpath("tbody/tr"):
+        cells = row.findall("td")
+        step_rounds.append((cells[comment_column].text.strip(), cells[loop_column].text_content().strip()))
+    assert step_rounds == [("第1轮", "1"), ("第2轮", "2"), ("失败步", "2")]
+    ok = (f"data:image/png;base64,{png_b64}" in html
           and "失败截图" in html
           and "执行环境" in html
           and "用例总览" in html
@@ -50,10 +60,10 @@ def test_report_loopindex_and_screenshot() -> bool:
           and "首个失败" in html
           and "备注" in html)
     print("报告 loopIndex+截图+环境+失败摘要:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_report_fail_reason_in_focus() -> bool:
+def test_report_fail_reason_in_focus() -> None:
     """失败焦点与步骤表展示 fail_reason_label。"""
     from autopilot.engine.executor import RunResult, StepResult
     from autopilot.engine.suite import SuiteResult
@@ -79,10 +89,10 @@ def test_report_fail_reason_in_focus() -> bool:
         and "搜索用例 / 关键字" in html
     )
     print("报告 fail_reason 焦点:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_report_parallel_devices_meta() -> bool:
+def test_report_parallel_devices_meta() -> None:
     """多机 meta.devices 的 ios / ios_1 等键全部出现在执行环境区。"""
     from autopilot.engine.executor import RunResult, StepResult
     from autopilot.engine.suite import SuiteResult
@@ -102,21 +112,21 @@ def test_report_parallel_devices_meta() -> bool:
     ok = ("U-AAA" in html and "U-BBB" in html
           and "ios_1" in html and "执行环境" in html)
     print("报告多机设备环境区:", "✅" if ok else "❌")
-    return ok
+    assert ok
 
 
-def test_report_path_timestamp() -> bool:
+def test_report_path_timestamp() -> None:
   tmp = tempfile.mkdtemp()
   p = default_report_path(tmp)
   ok = (p.startswith(os.path.join(tmp, "reports"))
         and re.search(r"autopilot_report_\d{8}_\d{6}\.html$", p) is not None)
   print("报告路径(reports/+时间戳):", "✅" if ok else "❌", os.path.basename(p))
-  return ok
+  assert ok
 
 
-def main() -> int:
+def test_batch_report(tmp_path) -> None:
     import shutil
-    tmp = tempfile.mkdtemp()
+    tmp = str(tmp_path)
     shutil.copy(os.path.join(SAMPLE_DIR, "login.tc"), os.path.join(tmp, "login.tc"))
     with open(os.path.join(tmp, "fail.tc.yaml"), "w", encoding="utf-8") as f:
         f.write(
@@ -140,12 +150,13 @@ def main() -> int:
         generated_at="2026-06-25 12:00:00",
         meta=ReportMeta(project_dir=tmp, suite_name="batch", fault_strategy="continue"),
     )
-    html = open(out, encoding="utf-8").read()
+    with open(out, encoding="utf-8") as report:
+        html = report.read()
     latest = os.path.join(tmp, "autopilot_report_latest.html")
 
     checks = {
         "发现2个用例": len(paths) == 2,
-        "1通过1失败": cc == {"total": 2, "passed": 1, "failed": 1},
+        "1通过1失败": cc == {"total": 2, "passed": 1, "failed": 1, "cancelled": 0},
         "报告含通过率": "通过率" in html or "%" in html,
         "报告含用例名": "login" in html and "failcase" in html,
         "报告自包含(无外部src)": "../codebase" not in html and "http://" not in html.split("body")[0],
@@ -155,18 +166,11 @@ def main() -> int:
         "生成latest副本": os.path.isfile(latest),
         "时间戳文件名": "autopilot_report_" in os.path.basename(out),
     }
-    ok = (
-        all(checks.values())
-        and test_report_loopindex_and_screenshot()
-        and test_report_fail_reason_in_focus()
-        and test_report_path_timestamp()
-        and test_report_parallel_devices_meta()
-    )
-    for k, v in checks.items():
-        print(("  ✅ " if v else "  ❌ ") + k)
-    print("\n总结:", "✅ 全部通过" if ok else "❌ 存在失败")
-    print("报告路径:", out)
-    return 0 if ok else 1
+    assert all(checks.values()), checks
+
+
+def main() -> int:
+    return int(pytest.main([__file__]))
 
 
 if __name__ == "__main__":

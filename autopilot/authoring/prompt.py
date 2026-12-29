@@ -10,6 +10,7 @@ import json
 from typing import Any
 
 from .contract import MAX_STEPS_PER_TURN, PLATFORM_KEYWORD_PREFIXES
+from .http_observation import for_model, history_for_model, public_request_url
 from .system_app_aliases import prompt_definitions
 
 #: 无平台前缀但仍应留给编写模型的公共步
@@ -86,6 +87,9 @@ def build_authoring_prompt(
     app_label: str = "",
 ) -> str:
     catalog_json = _compact_keyword_catalog(keyword_catalog, platform=platform)
+    if platform.strip().lower() == "http":
+        elements_text = for_model(elements_text)
+        start_url = public_request_url(start_url)
     elements_text = _trim_elements(elements_text)
     entry = ""
     if package_name:
@@ -194,15 +198,18 @@ def build_agent_turn_prompt(
     task_note: str = "",
 ) -> str:
     catalog_json = _compact_keyword_catalog(keyword_catalog, platform=platform)
-    hist_json = json.dumps(
-        history[-MAX_HISTORY_ITEMS:], ensure_ascii=False, separators=(",", ":")
-    )
+    history = history[-MAX_HISTORY_ITEMS:]
+    if platform.strip().lower() == "http":
+        history = history_for_model(history)
+        elements_text = for_model(elements_text)
+        start_url = public_request_url(start_url)
     elements_text = _trim_elements(elements_text)
     entry = ""
     if package_name:
         entry += f"\n目标应用包名/Bundle：{package_name}"
     if start_url:
         entry += f"\n起始 URL：{start_url}"
+    hist_json = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
     if input_text:
         entry += f"\n需求中要输入的文本：{input_text}"
     if screen:
