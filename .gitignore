@@ -32,8 +32,6 @@ skills-lock.json
 Thumbs.db
 
 # Local-only bulk / scratch (do not commit)
-# GitHub Actions：workflow 只留本机，不提交
-.github/
 referencedata/
 reverse/
 screenshots/
