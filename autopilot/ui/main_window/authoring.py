@@ -169,6 +169,7 @@ class AuthoringMixin(_Base):
             finally:
                 self._ai_refine_running = False
 
+        # noinspection PyUnresolvedReferences
         bridge.done.connect(_on_done, Qt.ConnectionType.QueuedConnection)
         if hasattr(self, "console") and self.console is not None:
             self.console.log(
@@ -180,8 +181,10 @@ class AuthoringMixin(_Base):
             try:
                 ai_tc, ai_result = refine_testcase_model(case_snapshot, use_llm=True)
             except Exception as exc:  # noqa: BLE001
+                # noinspection PyUnresolvedReferences
                 bridge.done.emit(None, None, str(exc))
                 return
+            # noinspection PyUnresolvedReferences
             bridge.done.emit(ai_tc, ai_result, None)
 
         threading.Thread(target=_worker, daemon=True, name="ai-case-refine").start()

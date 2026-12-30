@@ -11,7 +11,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "autopilot-core"
-version = "0.1.0"
+version = "0.1.1"
 description = "Headless keyword-driven test execution core for AutoPilot IDE and Autopilot-Platform Runner"
 readme = "docs/architecture/CORE_PACKAGE_MIGRATION.md"
 requires-python = ">=3.10"
