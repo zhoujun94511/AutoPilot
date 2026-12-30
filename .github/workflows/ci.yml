@@ -92,7 +92,12 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: |
-          python tools/build_core_wheel.py --offline --smoke --outdir dist-core
+          python tools/build_core_wheel.py --offline --outdir dist-core
+          python -m venv .smoke-venv
+          .smoke-venv/bin/python -m pip install --upgrade pip
+          .smoke-venv/bin/pip install dist-core/autopilot_core-*.whl
+          .smoke-venv/bin/python tools/build_core_wheel.py --offline --smoke --outdir dist-core
+          rm -rf .smoke-venv
           sha256sum dist-core/autopilot_core-*.whl > dist-core/SHA256SUMS.txt
 
       - name: Upload autopilot-core wheel artifact
