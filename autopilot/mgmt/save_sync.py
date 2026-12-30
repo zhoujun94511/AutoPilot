@@ -131,20 +131,36 @@ def extract_intent_steps_from_testcase(tc: "TestCase") -> list[dict[str, Any]]:
     return out
 
 
+def _has_solidified_step(nodes: list) -> bool:
+    """检查步骤树中是否包含已固化步骤（避免清空设计域原始意图步）。"""
+    from ..model.testcase import Step, StepSet
+
+    for node in nodes or []:
+        if isinstance(node, StepSet):
+            if _has_solidified_step(node.children):
+                return True
+            continue
+        if isinstance(node, Step):
+            remark = str(node.remark or "")
+            if "|solidified:" in remark or remark.startswith("solidified:"):
+                return True
+    return False
+
+
 def build_logical_case_patch(tc: "TestCase") -> dict[str, Any]:
     """构造 PATCH /design/logical-cases/{id} 请求体。"""
     body: dict[str, Any] = {}
+    is_bound = bool(str(getattr(tc, "logical_case_id", "") or "").strip())
     title = str(tc.name or "").strip()
     if title:
         body["title"] = title
     desc = str(getattr(getattr(tc, "desc", None), "description", "") or "").strip()
-    if desc:
+    if desc or is_bound:
         body["description"] = desc
     pre = str(getattr(getattr(tc, "desc", None), "precondition", "") or "").strip()
-    if pre:
-        pre_items = [part.strip() for part in re.split(r"[；;]", pre) if part.strip()]
-        if pre_items:
-            body["preconditions"] = pre_items
+    pre_items = [part.strip() for part in re.split(r"[；;]", pre) if part.strip()]
+    if pre_items or is_bound:
+        body["preconditions"] = pre_items
     steps = extract_intent_steps_from_testcase(tc)
     if steps:
         body["intent_steps"] = steps
@@ -155,6 +171,9 @@ def build_logical_case_patch(tc: "TestCase") -> dict[str, Any]:
         ]
         if logical_steps:
             body["logical_steps"] = logical_steps
+    elif is_bound and not _has_solidified_step(getattr(getattr(tc, "case", None), "steps", [])):
+        body["intent_steps"] = []
+        body["logical_steps"] = []
     return body
 
 

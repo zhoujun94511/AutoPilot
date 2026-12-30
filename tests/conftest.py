@@ -57,3 +57,17 @@ pytest_plugins = [
 def _stub_modal_dialogs():
     with stub_modal_dialogs():
         yield
+
+
+@pytest.fixture(autouse=True)
+def _ensure_autopilot_log_propagation():
+    """防止早先用例调用 setup_logging() 关闭 propagate 后导致后续 caplog 用例失效。"""
+    import logging
+
+    ap_logger = logging.getLogger("autopilot")
+    prev = ap_logger.propagate
+    ap_logger.propagate = True
+    try:
+        yield
+    finally:
+        ap_logger.propagate = prev

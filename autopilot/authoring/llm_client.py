@@ -85,10 +85,30 @@ def _explicit_provider_env() -> str:
     ).lower()
 
 
-def local_api_key(model: str = "") -> str:
+def _profile_role_for_purpose(purpose: str | None) -> str:
+    raw = (purpose or "authoring").strip().lower()
+    if raw == "fast":
+        return "fast"
+    kind = normalize_llm_purpose(purpose)
+    if kind == "locate":
+        return "grounding"
+    return "planner"
+
+
+def _explicit_profile_for_purpose(purpose: str | None = "authoring"):
+    from ..intent.model_profiles import resolve_model_profile
+
+    prof = resolve_model_profile(_profile_role_for_purpose(purpose))
+    return prof if prof.source in ("env", "json") else None
+
+
+def local_api_key(model: str = "", *, purpose: str | None = None) -> str:
     """解析本机直连 LLM API Key（与生效 Provider 严格同源，禁止跨厂商混用 Key）。"""
     if not _intent_cfg.vision_local_key_allowed():
         return ""
+    prof = _explicit_profile_for_purpose(purpose)
+    if prof is not None and prof.api_key:
+        return prof.api_key
     for key in ("AUTOPILOT_VISION_API_KEY", "AP_AI_API_KEY"):
         val = _env_str(key)
         if val:
@@ -202,7 +222,10 @@ def _is_claude_5_model(model: str) -> bool:
 
 
 def model_for_purpose(purpose: str | None = "authoring") -> str:
-    """本机按用途选模型：locate → PLANNING → 厂商专属环境变量 → 生效厂商默认模型。"""
+    """本机按用途选模型：ModelProfile → locate → PLANNING → 厂商专属环境变量 → 生效厂商默认模型。"""
+    prof = _explicit_profile_for_purpose(purpose)
+    if prof is not None and prof.model:
+        return prof.model
     kind = normalize_llm_purpose(purpose)
     if kind == "locate":
         for key in ("AP_AI_LOCATE_MODEL", "AUTOPILOT_AUTHORING_LOCATE_MODEL"):
@@ -246,8 +269,11 @@ def local_model(purpose: str | None = "authoring") -> str:
     return model_for_purpose(purpose)
 
 
-def local_base_url(model: str = "") -> str:
+def local_base_url(model: str = "", *, purpose: str | None = None) -> str:
     """按显式配置 / 厂商环境变量 / 模型前缀解析本机直连 Base URL（与 local_api_key 同源）。"""
+    prof = _explicit_profile_for_purpose(purpose)
+    if prof is not None and prof.base_url:
+        return prof.base_url.rstrip("/")
     for key in ("AUTOPILOT_VISION_BASE_URL", "AP_AI_BASE_URL"):
         if val := _env_str(key):
             return val.rstrip("/")
@@ -293,9 +319,10 @@ def _extract_anthropic_content_text(data: Any) -> str:
 
 def chat_local(prompt: str, *, purpose: str = "authoring") -> str:
     """直连本机配置的厂商 API（Anthropic 原生 Messages API 或 OpenAI 兼容 Chat Completions）。"""
-    exp_provider = _explicit_provider_env()
+    prof = _explicit_profile_for_purpose(purpose)
+    exp_provider = (prof.provider if prof is not None and prof.provider else _explicit_provider_env())
     model = model_for_purpose(purpose)
-    key = local_api_key(model)
+    key = local_api_key(model, purpose=purpose)
     if not key:
         log.warning(
             "本机未配置 AI Key（AP_AI_API_KEY / ANTHROPIC_API_KEY / AUTOPILOT_VISION_API_KEY），"
@@ -312,7 +339,7 @@ def chat_local(prompt: str, *, purpose: str = "authoring") -> str:
     )
     from ..intent.config import vision_reasoning_effort, vision_temperature
 
-    base = local_base_url(model)
+    base = local_base_url(model, purpose=purpose)
     provider = detect_provider(exp_provider, model, base)
     raw_max_tokens = (
         os.environ.get("AP_AI_CODEGEN_MAX_TOKENS")
@@ -347,10 +374,13 @@ def chat_local(prompt: str, *, purpose: str = "authoring") -> str:
             "anthropic-version": ANTHROPIC_API_VERSION,
             "Content-Type": "application/json",
         }
-        with httpx.Client(timeout=_intent_cfg.vision_timeout_sec()) as client:
-            resp = client.post(url, headers=headers, json=anth_body)
-            resp.raise_for_status()
-            data = resp.json()
+        try:
+            with httpx.Client(timeout=_intent_cfg.vision_timeout_sec()) as client:
+                resp = client.post(url, headers=headers, json=anth_body)
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.HTTPError as exc:
+            raise AuthoringError(f"LLM 请求失败：{exc}") from exc
         return _extract_anthropic_content_text(data)
 
     url = f"{base.rstrip('/')}/chat/completions"
@@ -373,14 +403,17 @@ def chat_local(prompt: str, *, purpose: str = "authoring") -> str:
     if not should_omit_temperature(provider, model, thinking_enabled=bool(thinking_on)):
         body["temperature"] = vision_temperature()
 
-    with httpx.Client(timeout=_intent_cfg.vision_timeout_sec()) as client:
-        resp = client.post(
-            url,
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json=body,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+    try:
+        with httpx.Client(timeout=_intent_cfg.vision_timeout_sec()) as client:
+            resp = client.post(
+                url,
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json=body,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPError as exc:
+        raise AuthoringError(f"LLM 请求失败：{exc}") from exc
     try:
         return str(data["choices"][0]["message"]["content"] or "")
     except (KeyError, IndexError, TypeError) as exc:
@@ -457,3 +490,147 @@ def complete_json(
     else:
         text = chat_local(prompt, purpose=purpose)
     return _extract_json_object(text)
+
+
+def complete_structured_json(
+    prompt: str,
+    schema_name: str,
+    schema: dict[str, Any],
+    *,
+    purpose: str = "authoring",
+    chat_fn: ChatFn | None = None,
+) -> dict[str, Any]:
+    """使用原生结构化输出（OpenAI json_schema / Anthropic forced tool_use）获取 JSON。
+
+    若传入自定义 ``chat_fn``、走 Platform 网关，或本机网关拒绝 ``response_format`` / ``tools``，
+    自动无缝降级回 ``complete_json``。
+    """
+    if len(prompt or "") > MAX_PROMPT_CHARS:
+        log.warning("prompt 过长：%d > %d 字符", len(prompt), MAX_PROMPT_CHARS)
+        raise AuthoringError("当前页面内容过多，AI 无法一次处理：请把需求拆成更小的步骤")
+    if chat_fn is not None or llm_mode() == "platform":
+        return complete_json(prompt, chat=chat_fn, purpose=purpose)
+
+    prof = _explicit_profile_for_purpose(purpose)
+    exp_provider = (prof.provider if prof is not None and prof.provider else _explicit_provider_env())
+    model = model_for_purpose(purpose)
+    key = local_api_key(model, purpose=purpose)
+    if not key:
+        log.warning(
+            "本机未配置 AI Key（AP_AI_API_KEY / ANTHROPIC_API_KEY / AUTOPILOT_VISION_API_KEY），"
+            "且未登录管理台"
+        )
+        raise AuthoringError(NO_LOCAL_KEY_MESSAGE)
+
+    import httpx
+
+    from ..intent.config import vision_reasoning_effort, vision_temperature
+    from ..intent.provider_profile import (
+        apply_max_output_tokens,
+        apply_reasoning_to_body,
+        detect_provider,
+        should_omit_temperature,
+    )
+    from ..intent.structured_llm import (
+        build_anthropic_tool_payload,
+        build_openai_json_schema_format,
+        extract_structured_response,
+        is_structured_unsupported_error,
+    )
+
+    base = local_base_url(model, purpose=purpose)
+    provider = detect_provider(exp_provider, model, base)
+    raw_max_tokens = (
+        os.environ.get("AP_AI_CODEGEN_MAX_TOKENS")
+        or os.environ.get("AP_AI_MAX_TOKENS")
+        or "4096"
+    )
+    try:
+        max_tokens = max(512, min(8192, int(raw_max_tokens)))
+    except ValueError:
+        max_tokens = 4096
+
+    system_prompt = "你只输出合法 JSON，不要 Markdown。"
+    use_anthropic = _use_anthropic_messages_api(exp_provider, model, base)
+    if use_anthropic:
+        clean_base = base.rstrip("/")
+        url = (
+            f"{clean_base}/messages"
+            if clean_base.endswith("/v1")
+            else f"{clean_base}/v1/messages"
+        )
+        tool_payload = build_anthropic_tool_payload(
+            [
+                {
+                    "name": schema_name,
+                    "description": f"Return structured JSON for {schema_name}",
+                    "parameters": schema,
+                }
+            ],
+            forced_tool=schema_name,
+        )
+        req_body: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": prompt}],
+            **tool_payload,
+        }
+        if not _is_claude_5_model(model) and not should_omit_temperature(
+            "anthropic", model
+        ):
+            req_body["temperature"] = vision_temperature()
+        headers = {
+            "x-api-key": key,
+            "anthropic-version": ANTHROPIC_API_VERSION,
+            "Content-Type": "application/json",
+        }
+    else:
+        url = f"{base.rstrip('/')}/chat/completions"
+        req_body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            "response_format": build_openai_json_schema_format(
+                schema_name, schema, strict=True
+            ),
+        }
+        apply_max_output_tokens(req_body, model, max_tokens)
+        apply_reasoning_to_body(
+            req_body,
+            provider=provider,
+            model=model,
+            effort=vision_reasoning_effort(),
+            base_url=base,
+        )
+        thinking_on = req_body.get("thinking") == {"type": "enabled"}
+        if not should_omit_temperature(provider, model, thinking_enabled=bool(thinking_on)):
+            req_body["temperature"] = vision_temperature()
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        }
+
+    try:
+        with httpx.Client(timeout=_intent_cfg.vision_timeout_sec()) as client:
+            resp = client.post(url, headers=headers, json=req_body)
+            if resp.status_code >= 400:
+                if is_structured_unsupported_error(resp.status_code, resp.text or ""):
+                    log.warning(
+                        "structured output unsupported (HTTP %s); falling back to complete_json",
+                        resp.status_code,
+                    )
+                    return complete_json(prompt, purpose=purpose)
+                resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPError as exc:
+        raise AuthoringError(f"LLM 请求失败：{exc}") from exc
+
+    extracted = extract_structured_response(
+        data, provider="anthropic" if use_anthropic else "openai"
+    )
+    if isinstance(extracted, dict):
+        return extracted
+    return complete_json(prompt, purpose=purpose)

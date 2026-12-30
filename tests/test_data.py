@@ -85,8 +85,9 @@ def test_redis() -> None:
 
 class FakeSSH:
     @staticmethod
-    def exec_command(cmd):
+    def exec_command(cmd, timeout=None):
         class R:
+            channel = None
             @staticmethod
             def read(): return f"out:{cmd}".encode()
         return None, R(), R()
@@ -163,7 +164,8 @@ def test_redis_dbindex_delmode() -> None:
             pass
     fake = FakeRedis2()
     ctx = ExecutionContext()
-    ctx.redis_factory = lambda _ip, _port, _pwd, _db: fake
+    dbs = []
+    ctx.redis_factory = lambda _ip, _port, _pwd, _db: (dbs.append(_db), fake)[1]
     tc = TestCase(name="r")
     tc.case.steps = [
         step("redis_connect_redis", alias="r1", redisIP="127.0.0.1", redisPort="6379"),
@@ -173,7 +175,7 @@ def test_redis_dbindex_delmode() -> None:
         step("redis_del_RedisKey", alias="r1", redisKey="u:*", dbIndex="3", delMode="模糊匹配"),
     ]
     res = Executor(ctx, fault_strategy=FaultStrategy.CONTINUE).run_testcase(tc)
-    ok = (fake.selected == 3                              # dbIndex 切到了 db3
+    ok = (3 in dbs                              # dbIndex 切到了 db3
           and "u:1" not in fake.store and "u:2" not in fake.store   # 模糊前缀删掉 u:*
           and "x:1" in fake.store                          # 非前缀保留
           and res.counts().get("FAIL", 0) == 0)

@@ -349,6 +349,75 @@ class FilesMixin(_Base):
         if self._confirm_close_docs([idx]):
             self._remove_doc(idx)
 
+    def _dirty_doc_indexes(self) -> list[int]:
+        """返回存在未保存修改（或尚未落盘）的已打开标签页索引列表。"""
+        dirty: list[int] = []
+        for idx, doc in enumerate(getattr(self, "_open_docs", [])):
+            if not doc.get("path") or doc.get("model") != doc.get("saved_model"):
+                dirty.append(idx)
+        return dirty
+
+    def _ensure_saved_before_action(
+        self, action_label: str, *, unattended: bool = False
+    ) -> bool:
+        """批量执行/上传前检查未保存标签页；返回 True 继续，False 中止。"""
+        dirty = self._dirty_doc_indexes()
+        if not dirty:
+            return True
+        if unattended:
+            if hasattr(self, "console"):
+                self.console.log(
+                    f"{action_label}：检测到 {len(dirty)} 个未保存标签页，"
+                    "无人值守模式将直接读取磁盘文件继续执行",
+                    "文件",
+                    "WARNING",
+                )
+            return True
+
+        titles = [
+            str(self._open_docs[i].get("title") or "未命名")
+            for i in dirty[:5]
+        ]
+        preview = "\n".join(f"• {t}" for t in titles)
+        if len(dirty) > 5:
+            preview += f"\n…等共 {len(dirty)} 个文件"
+        buttons = QMessageBox.StandardButton
+        choice = QMessageBox.question(
+            self,
+            "未保存的修改",
+            f"{action_label}会读取磁盘上的文件。\n"
+            f"以下标签页有未保存的修改：\n{preview}\n\n"
+            "是否先全部保存？",
+            buttons.SaveAll | buttons.Discard | buttons.Cancel,
+            buttons.SaveAll,
+        )
+        if choice in (buttons.SaveAll, buttons.Save, buttons.Yes):
+            active = self._tab_bar.currentIndex() if hasattr(self, "_tab_bar") else -1
+            for idx in dirty:
+                if not (0 <= idx < len(self._open_docs)):
+                    continue
+                self._select_tab(idx)
+                self._show_doc(self._open_docs[idx])
+                save = (
+                    self.save_current
+                    if self._open_docs[idx].get("path")
+                    else self.save_as_dialog
+                )
+                if not save():
+                    if 0 <= active < len(self._open_docs):
+                        self._select_tab(active)
+                        self._show_doc(self._open_docs[active])
+                    return False
+            if 0 <= active < len(self._open_docs):
+                self._select_tab(active)
+                self._show_doc(self._open_docs[active])
+            return True
+        if choice in (buttons.Discard, buttons.Ignore, buttons.No):
+            return True
+        if hasattr(self, "console"):
+            self.console.log(f"已取消{action_label}（存在未保存修改）", "文件", "WARNING")
+        return False
+
     def _confirm_close_docs(self, indexes) -> bool:
         active = self._tab_bar.currentIndex()
         save_indexes = []

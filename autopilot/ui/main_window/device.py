@@ -7,7 +7,7 @@ import threading
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSlot
+from PyQt6.QtCore import Q_ARG, QMetaObject, QObject, QThread, QTimer, Qt, pyqtSlot
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMainWindow, QMessageBox, QStackedWidget
 
@@ -69,6 +69,15 @@ else:
     _Base = DeviceMirrorMixin
 
 
+def _inspect_ctx_lock(obj: object) -> threading.RLock:
+    getter = getattr(obj, "_get_inspect_ctx_lock", None)
+    if callable(getter):
+        return getter()
+    from .device_mirror import DeviceMirrorMixin
+
+    return DeviceMirrorMixin._get_inspect_ctx_lock(obj)
+
+
 class DeviceMixin(_Base):
     # MainWindow / 兄弟 Mixin 拥有；仅注解，运行时不在此建属性
     console: Console
@@ -95,6 +104,7 @@ class DeviceMixin(_Base):
         # 运行时由 DeviceMirrorMixin 提供（类型检查基类是 QMainWindow，见不到）
         def _on_mirror_device_gone(self) -> None: ...
         def _start_mirror_from_connected(self, device: object) -> None: ...
+        def _get_inspect_ctx_lock(self) -> threading.RLock: ...
 
     def _on_devices_changed(self, android: list, ios: list) -> None:
         self._devices = (android, ios)
@@ -249,10 +259,26 @@ class DeviceMixin(_Base):
         )
 
     def _warn_inspect_unavailable(self, message: str) -> None:
+        if isinstance(self, QObject) and QThread.currentThread() is not self.thread():
+            QMetaObject.invokeMethod(
+                self,
+                "_warn_inspect_unavailable_on_ui",
+                Qt.ConnectionType.QueuedConnection,
+                Q_ARG(str, message),
+            )
+            return
+        self._warn_inspect_unavailable_on_ui(message)
+
+    @pyqtSlot(str)
+    def _warn_inspect_unavailable_on_ui(self, message: str) -> None:
         self.console.log(message, "检视", "WARNING")
         if hasattr(self, "inspector"):
             self.inspector.view.set_hint(
                 f"{message}\n点状态栏设备 Chip 或「设备 ▸ 已连接设备…」重新选择")
+
+    @pyqtSlot(str)
+    def _log_mirror_guard_warning_on_ui(self, message: str) -> None:
+        self.console.log(message, "镜像", "WARNING")
 
     def _commit_mobile_target(self, *, tag: str = "检视") -> bool:
         """Android/iOS 选定后统一提交：补齐 UDID、校验在线、标记 _inspect_chosen。"""
@@ -274,9 +300,10 @@ class DeviceMixin(_Base):
                 self._inspect_udid = bound_udid or ""
             return False
         # 换机/换平台：丢弃旧会话，避免画面与控制绑到不同 UDID
-        if self._inspect_ctx is not None:
-            bound = str(self._inspect_ctx.get_var("__device_udid__") or "")
-            bound_plat = str(self._inspect_ctx.get_var("__inspect_platform__") or "")
+        ctx = self._inspect_ctx
+        if ctx is not None:
+            bound = str(ctx.get_var("__device_udid__") or "")
+            bound_plat = str(ctx.get_var("__inspect_platform__") or "")
             cur_udid = (self._inspect_udid or "").strip()
             cur_plat = (self._inspect_platform or "").strip()
             if (bound and bound != cur_udid) or (bound_plat and bound_plat != cur_plat):
@@ -368,7 +395,16 @@ class DeviceMixin(_Base):
             return True
         get_logger(tag).warning(msg)
         if tag == "镜像":
-            self.console.log(msg.replace("\n", " "), "镜像", "WARNING")
+            flat_msg = msg.replace("\n", " ")
+            if isinstance(self, QObject) and QThread.currentThread() is not self.thread():
+                QMetaObject.invokeMethod(
+                    self,
+                    "_log_mirror_guard_warning_on_ui",
+                    Qt.ConnectionType.QueuedConnection,
+                    Q_ARG(str, flat_msg),
+                )
+            else:
+                self.console.log(flat_msg, "镜像", "WARNING")
         else:
             self._warn_inspect_unavailable(msg)
         return False
@@ -667,7 +703,9 @@ class DeviceMixin(_Base):
         ``blocking=False``：关闭/收尾放到后台线程，避免终止检视时卡住 GUI。
         关窗路径须 ``blocking=True``，确保进程退出前尽量释放端口。
         """
-        ctx = self._inspect_ctx
+        with _inspect_ctx_lock(self):
+            ctx = self._inspect_ctx
+            self._inspect_ctx = None
         old_udid = ""
         old_port: int | None = None
         if ctx is not None:
@@ -678,16 +716,17 @@ class DeviceMixin(_Base):
                     old_port = int(raw_port)
                 except (TypeError, ValueError):
                     old_port = None
-        self._inspect_ctx = None
         if hasattr(self, "inspector"):
             self.inspector.sync_cancel_btn()
-        self._release_sticky_mobile_ports(ctx)
         self._release_runner_exclude_if_unbound(old_udid)
 
         def _work() -> None:
-            self._close_mobile_driver(ctx)
-            self._quit_web_driver(ctx)
-            self._stop_our_appium(old_port)
+            try:
+                self._close_mobile_driver(ctx)
+                self._quit_web_driver(ctx)
+                self._stop_our_appium(old_port)
+            finally:
+                self._release_sticky_mobile_ports(ctx)
 
         if blocking or ctx is None:
             _work()
@@ -716,7 +755,9 @@ class DeviceMixin(_Base):
 
         非阻塞时先摘掉 ``_inspect_ctx``，避免后台 close 与下一次建会话竞态。
         """
-        ctx = self._inspect_ctx
+        with _inspect_ctx_lock(self):
+            ctx = self._inspect_ctx
+            self._inspect_ctx = None
         old_port: int | None = None
         if ctx is not None:
             raw_port = ctx.get_var("__appium_port__", None)
@@ -725,12 +766,13 @@ class DeviceMixin(_Base):
                     old_port = int(raw_port)
                 except (TypeError, ValueError):
                     old_port = None
-        self._inspect_ctx = None
-        self._release_sticky_mobile_ports(ctx)
 
         def _work() -> None:
-            self._close_mobile_driver(ctx)
-            self._stop_our_appium(old_port)
+            try:
+                self._close_mobile_driver(ctx)
+                self._stop_our_appium(old_port)
+            finally:
+                self._release_sticky_mobile_ports(ctx)
 
         if blocking or ctx is None:
             _work()
@@ -825,8 +867,6 @@ class DeviceMixin(_Base):
                 if not mirror_active:
                     self._inspect_handoff_active = False
                 elif isinstance(self, QObject):
-                    from PyQt6.QtCore import QMetaObject, Qt
-
                     QMetaObject.invokeMethod(
                         self,
                         "_complete_inspect_handoff_on_ui",
@@ -852,72 +892,75 @@ class DeviceMixin(_Base):
 
     def _inspector_mobile_snapshot(self, plat: str):
         from ...keywords.mobile.driver import get_manager
-        if self._inspect_ctx is None:
-            self._inspect_ctx = ExecutionContext()
-            self._inspect_ctx.set_var("__device_udid__", self._inspect_udid)
-            self._inspect_ctx.set_var("__inspect_platform__", plat)
-            backend_mode = getattr(self, "_ios_backend_mode", "auto") or "auto"
-            self._inspect_ctx.set_var("__mobile_backend_mode__", backend_mode)
-            rt = self._bind_sticky_mobile_ports(
-                self._inspect_ctx, self._inspect_udid, plat
-            )
-            if plat == "iOS":
-                from ...mobile import ios_bootstrap as ib  # 延迟：iOS 工具链
-                base_vars: dict = {}
-                if self._inspect_wda:
-                    base_vars["__appium_caps__"] = {"wdaBundleId": self._inspect_wda}
-                if self._ios_inspector_uses_appium():
-                    wda_port = int(
-                        self._inspect_ctx.get_var("__wda_local_port__")
-                        or (rt.ports.wda_port if rt else 8100)
-                    )
-                    mjpeg_port = int(
-                        self._inspect_ctx.get_var("__mjpeg_server_port__")
-                        or (rt.ports.mjpeg_port if rt else 9100)
-                    )
-                    ib.merge_appium_ios_caps(
-                        base_vars,
-                        self._inspect_udid,
-                        self._inspect_wda.strip(),
-                        backend_mode,
-                        extra={
-                            "appium:wdaLocalPort": wda_port,
-                            "appium:mjpegServerPort": mjpeg_port,
-                        },
-                    )
-                    caps = base_vars.get("__appium_caps__")
-                    if isinstance(caps, dict):
-                        if "appium:webDriverAgentUrl" in caps:
-                            caps["appium:webDriverAgentUrl"] = f"http://127.0.0.1:{wda_port}"
-                        if "webDriverAgentUrl" in caps:
-                            caps["webDriverAgentUrl"] = f"http://127.0.0.1:{wda_port}"
-                    srv_url = getattr(getattr(self, "_appium_server", None), "url", None)
-                    default_url = (
-                        rt.appium_url if rt is not None else "http://127.0.0.1:4723"
-                    )
-                    self._inspect_ctx.set_var(
-                        "__appium_server__", srv_url or default_url
-                    )
-                for k, v in base_vars.items():
-                    self._inspect_ctx.set_var(k, v)
-            elif self._inspect_wda:
-                raw_caps = self._inspect_ctx.get_var("__appium_caps__")
-                caps = dict(raw_caps) if isinstance(raw_caps, dict) else {}
-                caps["wdaBundleId"] = self._inspect_wda
-                self._inspect_ctx.set_var("__appium_caps__", caps)
-        else:
-            self._bind_sticky_mobile_ports(
-                self._inspect_ctx, self._inspect_udid, plat
-            )
-        # 协作取消：终止检视时置位，打断 IosDevicePrep 等待循环
-        if hasattr(self, "inspector"):
-            self._inspect_ctx.set_var(
-                "__inspect_cancel_event__", self.inspector.cancel_event)
+        with _inspect_ctx_lock(self):
+            ctx = self._inspect_ctx
+            if ctx is None:
+                ctx = ExecutionContext()
+                ctx.set_var("__device_udid__", self._inspect_udid)
+                ctx.set_var("__inspect_platform__", plat)
+                backend_mode = getattr(self, "_ios_backend_mode", "auto") or "auto"
+                ctx.set_var("__mobile_backend_mode__", backend_mode)
+                rt = self._bind_sticky_mobile_ports(
+                    ctx, self._inspect_udid, plat
+                )
+                if plat == "iOS":
+                    from ...mobile import ios_bootstrap as ib  # 延迟：iOS 工具链
+                    base_vars: dict = {}
+                    if self._inspect_wda:
+                        base_vars["__appium_caps__"] = {"wdaBundleId": self._inspect_wda}
+                    if self._ios_inspector_uses_appium():
+                        wda_port = int(
+                            ctx.get_var("__wda_local_port__")
+                            or (rt.ports.wda_port if rt else 8100)
+                        )
+                        mjpeg_port = int(
+                            ctx.get_var("__mjpeg_server_port__")
+                            or (rt.ports.mjpeg_port if rt else 9100)
+                        )
+                        ib.merge_appium_ios_caps(
+                            base_vars,
+                            self._inspect_udid,
+                            self._inspect_wda.strip(),
+                            backend_mode,
+                            extra={
+                                "appium:wdaLocalPort": wda_port,
+                                "appium:mjpegServerPort": mjpeg_port,
+                            },
+                        )
+                        caps = base_vars.get("__appium_caps__")
+                        if isinstance(caps, dict):
+                            if "appium:webDriverAgentUrl" in caps:
+                                caps["appium:webDriverAgentUrl"] = f"http://127.0.0.1:{wda_port}"
+                            if "webDriverAgentUrl" in caps:
+                                caps["webDriverAgentUrl"] = f"http://127.0.0.1:{wda_port}"
+                        srv_url = getattr(getattr(self, "_appium_server", None), "url", None)
+                        default_url = (
+                            rt.appium_url if rt is not None else "http://127.0.0.1:4723"
+                        )
+                        ctx.set_var(
+                            "__appium_server__", srv_url or default_url
+                        )
+                    for k, v in base_vars.items():
+                        ctx.set_var(k, v)
+                elif self._inspect_wda:
+                    raw_caps = ctx.get_var("__appium_caps__")
+                    caps = dict(raw_caps) if isinstance(raw_caps, dict) else {}
+                    caps["wdaBundleId"] = self._inspect_wda
+                    ctx.set_var("__appium_caps__", caps)
+                self._inspect_ctx = ctx
+            else:
+                self._bind_sticky_mobile_ports(
+                    ctx, self._inspect_udid, plat
+                )
+            # 协作取消：终止检视时置位，打断 IosDevicePrep 等待循环
+            if hasattr(self, "inspector"):
+                ctx.set_var(
+                    "__inspect_cancel_event__", self.inspector.cancel_event)
         if plat == "Android" or (plat == "iOS" and self._ios_inspector_uses_appium()):
             failure = self._appium_startup_failure("检视")
             if failure is not None:
                 return failure
-        mgr = get_manager(self._inspect_ctx)
+        mgr = get_manager(ctx)
         last = ""
         for attempt in range(2):            # 会话失效（terminated/not started）→ 关掉重建一次
             # noinspection PyBroadException
@@ -960,17 +1003,20 @@ class DeviceMixin(_Base):
 
     def _inspector_web_snapshot(self):
         """Web 检视：复用浏览器会话（无则新建并打开 URL）→ DOM 快照 + 截图。"""
-        if self._inspect_ctx is None:
-            self._inspect_ctx = ExecutionContext()
-        eng = getattr(self, "_web_engine", None) or settings.web_engine()
-        if eng in ("selenium", "playwright"):
-            self._inspect_ctx.set_var("__web_engine__", eng)
+        with _inspect_ctx_lock(self):
+            ctx = self._inspect_ctx
+            if ctx is None:
+                ctx = ExecutionContext()
+                self._inspect_ctx = ctx
+            eng = getattr(self, "_web_engine", None) or settings.web_engine()
+            if eng in ("selenium", "playwright"):
+                ctx.set_var("__web_engine__", eng)
         browser = getattr(self, "_inspect_browser", "chrome") or "chrome"
         # noinspection PyBroadException
         try:
             from ...keywords.web.driver import get_manager as get_web_manager
             from ...inspector.web_snapshot import web_snapshot
-            mgr = get_web_manager(self._inspect_ctx)
+            mgr = get_web_manager(ctx)
             # noinspection PyBroadException
             try:
                 drv = mgr.driver()
@@ -991,10 +1037,11 @@ class DeviceMixin(_Base):
 
     def _ios_session_alive(self) -> bool:
         """iOS 是否已有可用自动化会话（含 Appium session 探活）。"""
-        if self._inspect_ctx is None:
+        ctx = self._inspect_ctx
+        if ctx is None:
             return False
         from ...keywords.mobile.driver import get_manager, ios_session_probe  # 延迟：可选 Appium/WDA
-        return ios_session_probe(get_manager(self._inspect_ctx))
+        return ios_session_probe(get_manager(ctx))
 
     def _inspector_fill_step(self, locator: str) -> None:
         from ...model.testcase import Step, StepVerbs, ParamValue  # 延迟：仅回填步骤定位符

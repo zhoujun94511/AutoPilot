@@ -18,6 +18,8 @@ from ...runtime.log import get_logger
 from ..errors import clean_driver_err, mobile_dependency_error
 from ..widgets.inspector_panel import SnapshotWorker
 
+_INSPECT_CTX_LOCK_INIT = threading.Lock()
+
 # 静态检查用 QMainWindow + 显式成员注解（避免循环导入丢属性）；运行时基类为 object。
 if TYPE_CHECKING:
     from ...keywords.mobile.appium_server import AppiumServer
@@ -66,6 +68,17 @@ class DeviceMirrorMixin(_Base):
         def _release_device_session(self, *, blocking: bool = False) -> None: ...
         def _ios_session_alive(self) -> bool: ...
         def _focus_right_view(self, name: str) -> None: ...
+
+    def _get_inspect_ctx_lock(self) -> threading.RLock:
+        """惰性获取 ``_inspect_ctx`` 同步锁（兼容未跑 __init__ 的测试桩）。"""
+        lock = getattr(self, "_inspect_ctx_lock", None)
+        if lock is None:
+            with _INSPECT_CTX_LOCK_INIT:
+                lock = getattr(self, "_inspect_ctx_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._inspect_ctx_lock = lock
+        return lock
 
     def _bind_sticky_mobile_ports(
         self,
@@ -471,17 +484,20 @@ class DeviceMirrorMixin(_Base):
                     return False
                 time.sleep(0.2)
 
-        if self._inspect_ctx is None:
-            self._inspect_ctx = ExecutionContext()
-            self._inspect_ctx.set_var("__device_udid__", target_udid)
-            self._inspect_ctx.set_var("__inspect_platform__", "iOS")
-            backend_mode = getattr(self, "_ios_backend_mode", "auto") or "auto"
-            self._inspect_ctx.set_var("__mobile_backend_mode__", backend_mode)
-        rt = self._bind_sticky_mobile_ports(self._inspect_ctx, target_udid, "ios")
+        with self._get_inspect_ctx_lock():
+            ctx = self._inspect_ctx
+            if ctx is None:
+                ctx = ExecutionContext()
+                ctx.set_var("__device_udid__", target_udid)
+                ctx.set_var("__inspect_platform__", "iOS")
+                backend_mode = getattr(self, "_ios_backend_mode", "auto") or "auto"
+                ctx.set_var("__mobile_backend_mode__", backend_mode)
+                self._inspect_ctx = ctx
+            rt = self._bind_sticky_mobile_ports(ctx, target_udid, "ios")
 
-        cancel = getattr(self, "_mirror_cancel", None)
-        if cancel is not None:
-            self._inspect_ctx.set_var("__inspect_cancel_event__", cancel)
+            cancel = getattr(self, "_mirror_cancel", None)
+            if cancel is not None:
+                ctx.set_var("__inspect_cancel_event__", cancel)
 
         wda = (self._inspect_wda or "").strip()
         if not wda:
@@ -503,8 +519,8 @@ class DeviceMirrorMixin(_Base):
             # 仅镜像控制会话禁用空闲看门狗（newCommandTimeout=0）：镜像是交互式的，用户
             # 盯着画面不发指令时不能让 Appium 判超时杀 session。检视快照是一次性的，沿用
             # 默认 60s，不受此影响（改动面只限镜像）。
-            wda_port = int(self._inspect_ctx.get_var("__wda_local_port__") or (rt.ports.wda_port if rt else 8100))
-            mjpeg_port = int(self._inspect_ctx.get_var("__mjpeg_server_port__") or (rt.ports.mjpeg_port if rt else 9100))
+            wda_port = int(ctx.get_var("__wda_local_port__") or (rt.ports.wda_port if rt else 8100))
+            mjpeg_port = int(ctx.get_var("__mjpeg_server_port__") or (rt.ports.mjpeg_port if rt else 9100))
             ib.merge_appium_ios_caps(
                 base_vars, target_udid, wda, getattr(self, "_ios_backend_mode", "auto"),
                 extra={
@@ -520,14 +536,14 @@ class DeviceMirrorMixin(_Base):
                     caps["webDriverAgentUrl"] = f"http://127.0.0.1:{wda_port}"
             srv_url = getattr(getattr(self, "_appium_server", None), "url", None)
             default_url = rt.appium_url if rt is not None else "http://127.0.0.1:4723"
-            self._inspect_ctx.set_var("__appium_server__", srv_url or default_url)
+            ctx.set_var("__appium_server__", srv_url or default_url)
         for k, v in base_vars.items():
-            self._inspect_ctx.set_var(k, v)
+            ctx.set_var(k, v)
 
         if self._ios_inspector_uses_appium() and not self._ensure_appium_server("镜像"):
             return False
 
-        mgr = get_manager(self._inspect_ctx)
+        mgr = get_manager(ctx)
         last = ""
         for attempt in range(2):
             # noinspection PyBroadException
@@ -715,8 +731,11 @@ class DeviceMirrorMixin(_Base):
             if fallback_mjpeg or not _highfps_active:
                 self._activate_mjpeg_mirror()
                 return
+            ctx = self._inspect_ctx
+            if ctx is None:
+                return
             from ...keywords.mobile.driver import get_manager, mirror_control_sink
-            mgr = get_manager(self._inspect_ctx)
+            mgr = get_manager(ctx)
             # noinspection PyBroadException
             try:
                 control = mirror_control_sink(mgr, mgr.driver())

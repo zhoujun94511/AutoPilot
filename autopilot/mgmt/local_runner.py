@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -21,6 +22,18 @@ from typing import Optional
 from ..runtime import subproc
 
 DEFAULT_RUNNER_MODULE = "autopilot.runner"
+_SAFE_RUNNER_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _sanitize_runner_filename(runner_id: str) -> str:
+    """净化用于日志/状态文件名的 runner_id，拒绝 '..' 及非法路径字符。"""
+    raw = (runner_id or "").strip()
+    if ".." in raw:
+        raise ValueError(f"非法的 runner_id（不允许包含 '..'）：{runner_id!r}")
+    sanitized = _SAFE_RUNNER_ID_RE.sub("_", raw).strip("._")
+    if not sanitized or ".." in sanitized:
+        raise ValueError(f"非法的 runner_id：{runner_id!r}")
+    return sanitized
 
 
 def runner_module_name() -> str:
@@ -91,6 +104,7 @@ class LocalRunnerProcess:
             ) from exc
 
         rid = (runner_id or "").strip() or default_local_runner_id()
+        safe_rid = _sanitize_runner_filename(rid)
         cmd = [
             sys.executable,
             "-m",
@@ -106,7 +120,7 @@ class LocalRunnerProcess:
         ]
         log_dir = Path(tempfile.gettempdir()) / "autopilot_local_runner"
         log_dir.mkdir(parents=True, exist_ok=True)
-        self._log_path = log_dir / f"{rid}.log"
+        self._log_path = log_dir / f"{safe_rid}.log"
         # 启动前若单个本地 Runner 日志超过 5MB 则轮转，并清理 14 天前旧日志
         try:
             if self._log_path.is_file() and self._log_path.stat().st_size > 5_000_000:

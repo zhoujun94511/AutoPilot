@@ -20,9 +20,25 @@ from typing import Any
 from .file_lock import exclusive_file_lock
 
 _MAX_RECENT = 10
+_SECRET_CACHE_TTL_S = 5.0
 _settings_lock = threading.RLock()
 _file_lock_held = False  # Accessed only while holding _settings_lock.
+_secret_cache: dict[tuple[str, str], tuple[str, float, tuple[int, int] | None]] = {}
 _log = logging.getLogger(__name__)
+
+
+def _settings_file_sig() -> tuple[int, int] | None:
+    try:
+        st = os.stat(_path())
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def invalidate_secret_cache() -> None:
+    """清空进程内凭据/登录态缓存（写回/登出/测试切换时调用）。"""
+    with _settings_lock:
+        _secret_cache.clear()
 
 
 def _serialized_update(update):
@@ -100,6 +116,7 @@ def save(data: dict) -> bool:
         _harden_path_permissions(staged, is_dir=False)
         os.replace(staged, path)
         staged = ""
+        _secret_cache.clear()
         return True
     except (OSError, TypeError, ValueError) as exc:
         _log.warning("用户设置保存失败（%s）", type(exc).__name__)
@@ -953,28 +970,45 @@ def _migrate_legacy_secret(data: dict, keys: tuple[str, ...], writer, plain: str
 
 
 def _read_secret(*, kind: str, enc_key: str, plain_key: str, writer) -> str:
+    cfg_dir = config_dir()
+    cache_key = (cfg_dir, kind)
+    file_sig = _settings_file_sig()
+    now = time.monotonic()
+    with _settings_lock:
+        cached = _secret_cache.get(cache_key)
+        if cached is not None:
+            cached_val, cached_ts, cached_sig = cached
+            if cached_sig == file_sig and (now - cached_ts) < _SECRET_CACHE_TTL_S:
+                return cached_val
+
+    result = ""
     from_kr = _secret_keyring_get(kind)
     if from_kr:
-        return from_kr
-    data = load()
-    enc = str(data.get(enc_key, "") or "").strip()
-    if enc:
-        plain = _decrypt_mc_password(enc)
-        # 旧 Fernet 密文在可升级时迁到钥匙串 / DPAPI
-        if plain and enc.startswith("v1:"):
-            try:
-                _migrate_legacy_secret(data, (enc_key, plain_key), writer, plain)
-            except (OSError, RuntimeError, ValueError, TypeError):
-                pass
-        return plain
-    plain = str(data.get(plain_key, "") or "").strip()
-    if plain:
-        try:
-            _migrate_legacy_secret(data, (enc_key, plain_key), writer, plain)
-        except (OSError, RuntimeError, ValueError, TypeError):
-            return plain
-        return plain
-    return ""
+        result = from_kr
+    else:
+        data = load()
+        enc = str(data.get(enc_key, "") or "").strip()
+        if enc:
+            plain = _decrypt_mc_password(enc)
+            # 旧 Fernet 密文在可升级时迁到钥匙串 / DPAPI
+            if plain and enc.startswith("v1:"):
+                try:
+                    _migrate_legacy_secret(data, (enc_key, plain_key), writer, plain)
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+            result = plain
+        else:
+            plain = str(data.get(plain_key, "") or "").strip()
+            if plain:
+                try:
+                    _migrate_legacy_secret(data, (enc_key, plain_key), writer, plain)
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+                result = plain
+
+    with _settings_lock:
+        _secret_cache[cache_key] = (result, time.monotonic(), _settings_file_sig())
+    return result
 
 
 @_serialized_update
@@ -988,7 +1022,12 @@ def _write_secret(*, kind: str, value: str, enc_key: str, plain_key: str) -> boo
         data[enc_key] = _encrypt_mc_password(value)
     else:
         data.pop(enc_key, None)
-    return save(data)
+    ok = save(data)
+    if ok:
+        _secret_cache[(config_dir(), kind)] = (value, time.monotonic(), _settings_file_sig())
+    else:
+        _secret_cache.pop((config_dir(), kind), None)
+    return ok
 
 
 def mc_password() -> str:
@@ -1109,6 +1148,7 @@ def set_mc_user_profile(*, user_id: str = "", username: str = "", role: str = ""
 
 def clear_mc_session() -> None:
     """仅清空会话令牌与缓存身份，保留已保存账号密码供重新登录复用。"""
+    invalidate_secret_cache()
     set_mc_jwt("")
     set_mc_refresh("")
     set_value("mc_user_id", "")
@@ -1117,6 +1157,7 @@ def clear_mc_session() -> None:
 
 def clear_mc_credentials() -> None:
     """显式登出/清除凭据：删除当前账号钥匙串、密码、会话令牌与组织/项目上下文。"""
+    invalidate_secret_cache()
     cur_user = mc_username()
     if cur_user:
         _mc_keyring_store(cur_user, "")

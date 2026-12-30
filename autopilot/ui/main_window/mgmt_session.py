@@ -34,6 +34,18 @@ _MGMT_WRITE_ACTION_IDS = (
 )
 
 
+def is_auth_rejection(exc: BaseException) -> bool:
+    """仅当服务端明确返回 401/403 时为 True（不做字符串猜测）。"""
+    for obj in (exc, getattr(exc, "response", None)):
+        try:
+            code = int(getattr(obj, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            code = 0
+        if code in (401, 403):
+            return True
+    return False
+
+
 def mgmt_write_enabled(*, logged_in: bool, has_project: bool) -> bool:
     return bool(logged_in and has_project)
 
@@ -99,8 +111,17 @@ class MgmtSessionMixin(_Base):
                 if out:
                     self._mgmt_refresh_session_ui()
                     return True
-            except _SESSION_ERRS:
-                settings.clear_mc_session()
+            except _SESSION_ERRS as exc:
+                if is_auth_rejection(exc):
+                    settings.clear_mc_session()
+                else:
+                    # 网络/临时错误：保留令牌，离线继续，避免误清会话
+                    if hasattr(self, "console"):
+                        self.console.log(
+                            f"管理台暂不可达，保留已有登录并以离线模式继续：{exc}", "管理台",
+                        )
+                    self._mgmt_refresh_session_ui()
+                    return True
 
         from ..widgets.mgmt_login_gate_dialog import MgmtLoginGateDialog  # 延迟：仅登录门禁弹窗
 
@@ -173,8 +194,7 @@ class MgmtSessionMixin(_Base):
         if not (settings.mc_username() and settings.mc_password()):
             return self.ensure_ide_login(force_dialog=True)
 
-        settings.clear_mc_session()
-        self._mgmt_refresh_session_ui()
+        # 不预先清会话：新登录成功会覆盖令牌，失败则保留旧会话
 
         def work():
             return login_and_persist()

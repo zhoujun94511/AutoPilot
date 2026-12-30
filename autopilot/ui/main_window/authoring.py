@@ -82,6 +82,150 @@ class AuthoringMixin(_Base):
                 except (OSError, RuntimeError, AttributeError, TypeError):
                     pass
 
+    def authoring_ai_refine(self) -> None:
+        """一键精修当前打开的测试用例，支持本地规则秒级精修或后台异步 AI 增强精修。"""
+        import copy
+        import threading
+
+        from PyQt6.QtCore import QObject, Qt, pyqtSignal
+        from PyQt6.QtWidgets import QMessageBox
+
+        from ...authoring.case_refiner import refine_testcase_model
+        from ..confirm import confirm_tri
+
+        cur_widget = self.center.currentWidget() if hasattr(self, "center") else None
+        case = getattr(self.case_editor, "case", None) if hasattr(self, "case_editor") else None
+        if cur_widget is not self.case_editor or case is None:
+            QMessageBox.information(
+                self,
+                "AI 精修当前用例",
+                "请先打开一个测试用例（.tc.yaml）后再执行精修。",
+            )
+            return
+
+        if getattr(self, "_ai_refine_running", False):
+            QMessageBox.information(
+                self,
+                "AI 精修当前用例",
+                "当前已有后台 AI 精修任务正在执行，请稍候完成后再试。",
+            )
+            return
+
+        choice = confirm_tri(
+            self,
+            "AI 精修当前用例",
+            (
+                "请选择精修模式：\n"
+                "• 规则快速精修（本地秒级）：合并冗余等待/截屏、提取凭据与变量、补全说明与断言\n"
+                "• AI 增强精修（调用模型）：在规则精修基础上调用模型进一步优化步骤与断言（后台运行不卡顿）"
+            ),
+            yes_text="规则快速精修（本地秒级）",
+            no_text="AI 增强精修（调用模型）",
+            cancel_text="取消",
+            default="yes",
+        )
+        if choice == "cancel":
+            return
+
+        if choice == "yes":
+            refined_tc, result = refine_testcase_model(case, use_llm=False)
+            self._authoring_apply_refine_result(case, refined_tc, result)
+            return
+
+        # 后台线程执行 AI 增强精修，完成后通过 Qt 队列信号切回 UI 线程
+        class _RefineBridge(QObject):
+            done = pyqtSignal(object, object, object)
+
+        bridge = _RefineBridge(self)
+        self._ai_refine_running = True
+        self._ai_refine_bridge = bridge
+        case_snapshot = copy.deepcopy(case)
+
+        def _on_done(done_tc, done_result, err) -> None:
+            try:
+                self._ai_refine_running = False
+                self._ai_refine_bridge = None
+                bridge.deleteLater()
+                if err is not None:
+                    QMessageBox.warning(
+                        self,
+                        "AI 精修当前用例",
+                        f"AI 增强精修失败：{err}",
+                    )
+                    return
+                current_case = (
+                    getattr(self.case_editor, "case", None)
+                    if hasattr(self, "case_editor")
+                    else None
+                )
+                if current_case is not case:
+                    if hasattr(self, "console") and self.console is not None:
+                        self.console.log(
+                            "[authoring] 后台 AI 精修已完成，但当前编辑器已切换用例，已取消应用。",
+                            source="authoring",
+                        )
+                    return
+                self._authoring_apply_refine_result(case, done_tc, done_result)
+            finally:
+                self._ai_refine_running = False
+
+        bridge.done.connect(_on_done, Qt.ConnectionType.QueuedConnection)
+        if hasattr(self, "console") and self.console is not None:
+            self.console.log(
+                "[authoring] 正在后台执行 AI 增强精修，请稍候…",
+                source="authoring",
+            )
+
+        def _worker() -> None:
+            try:
+                ai_tc, ai_result = refine_testcase_model(case_snapshot, use_llm=True)
+            except Exception as exc:  # noqa: BLE001
+                bridge.done.emit(None, None, str(exc))
+                return
+            bridge.done.emit(ai_tc, ai_result, None)
+
+        threading.Thread(target=_worker, daemon=True, name="ai-case-refine").start()
+
+    def _authoring_apply_refine_result(self, case, refined_tc, result) -> None:
+        """在 UI 线程展示精修摘要，经用户确认后应用到当前编辑器。"""
+        from PyQt6.QtWidgets import QMessageBox
+
+        from ...authoring.case_refiner import format_refine_summary
+        from ..confirm import confirm
+
+        summary = format_refine_summary(result)
+        if not result.changes and not result.extracted_vars:
+            QMessageBox.information(
+                self,
+                "AI 精修当前用例",
+                f"{summary}\n\n当前用例无需自动修改。",
+            )
+            return
+
+        if not confirm(
+            self,
+            "AI 精修当前用例",
+            f"{summary}\n\n确认应用以上精修到当前编辑器？（应用后可 Ctrl+Z 撤销或 Ctrl+S 保存）",
+            yes_text="应用精修",
+            no_text="取消",
+        ):
+            return
+
+        if hasattr(self.case_editor, "_push_undo"):
+            # noinspection PyProtectedMember
+            self.case_editor._push_undo()
+        case.before.steps = list(refined_tc.before.steps)
+        case.case.steps = list(refined_tc.case.steps)
+        case.after.steps = list(refined_tc.after.steps)
+        case.fault.steps = list(refined_tc.fault.steps)
+        self.case_editor.rerender()
+        if hasattr(self, "console") and self.console is not None:
+            self.console.log(
+                f"[authoring] 已精修当前用例：{result.original_count} → {result.refined_count} 步"
+                + (f"，提取变量 {len(result.extracted_vars)} 项" if result.extracted_vars else ""),
+                source="authoring",
+            )
+
     def _authoring_open_and_run(self, path: str) -> None:
         """草稿未过门禁时的收尾：打开用例并按 F5 同一条路径异步试跑。
 

@@ -302,3 +302,30 @@ def test_cli_import_from_file(tmp_path: Path):
     assert "intent_act" in text
     assert "mapping_required" not in text
     assert (proj / "bindings" / "lc-cli.json").is_file()
+
+
+def test_load_binding_falls_back_when_lock_raises_permission_error(tmp_path: Path, monkeypatch):
+    from autopilot.intent import bindings as bindings_mod
+
+    ensure_empty_binding(tmp_path, "lc-ro", revision_id="r-ro")
+    upsert_step_binding(
+        tmp_path,
+        "lc-ro",
+        "s1",
+        platform="web",
+        keyword_id="web_element_click",
+        params={"locator": "id=submit"},
+        candidates=[{"locator": "id=submit", "score": 1.0}],
+        resolver="manual",
+    )
+
+    def _deny_lock(_path, *, timeout: float = 10.0):
+        raise PermissionError("read-only filesystem")
+
+    monkeypatch.setattr(bindings_mod, "_binding_lock", _deny_lock)
+
+    doc = load_binding(tmp_path, "lc-ro")
+    assert doc["logical_case_id"] == "lc-ro"
+    assert doc["revision_id"] == "r-ro"
+    assert doc["steps"]["s1"]["keyword_id"] == "web_element_click"
+    assert doc["steps"]["s1"]["params"]["locator"] == "id=submit"

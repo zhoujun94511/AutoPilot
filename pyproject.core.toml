@@ -63,6 +63,10 @@ data = [
 web_playwright = [
     "playwright>=1.40",
 ]
+# Optional image/vision helpers (Pillow for screenshot cropping/annotation)
+vision = [
+    "Pillow>=10.0",
+]
 # Backward-compatible alias for mobile transport extras
 mobile_extra = [
     "adbutils>=2.8",

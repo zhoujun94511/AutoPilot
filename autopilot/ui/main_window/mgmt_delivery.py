@@ -479,6 +479,9 @@ class MgmtDeliveryMixin(_Base):
         proj = self._mgmt_require_project()
         if not proj:
             return
+        ensure_saved = getattr(self, "_ensure_saved_before_action", None)
+        if callable(ensure_saved) and not ensure_saved("上传工程制品"):
+            return
         proceed, approval = self._authoring_release_approval(proj)
         if not proceed:
             return
@@ -789,6 +792,9 @@ class MgmtDeliveryMixin(_Base):
         proj = self._mgmt_require_project()
         if not proj:
             return
+        ensure_saved = getattr(self, "_ensure_saved_before_action", None)
+        if callable(ensure_saved) and not ensure_saved("逻辑用例一键入队"):
+            return
         from ..widgets.mgmt_submit_job_dialog import MgmtSubmitJobDialog  # 延迟：仅提交作业弹窗
 
         pid = self._mgmt_require_project_id(title="逻辑用例一键入队")
@@ -957,6 +963,9 @@ class MgmtDeliveryMixin(_Base):
             return
         proj = self._mgmt_require_project()
         if not proj:
+            return
+        ensure_saved = getattr(self, "_ensure_saved_before_action", None)
+        if callable(ensure_saved) and not ensure_saved("提交远程批跑"):
             return
         from ..widgets.mgmt_submit_job_dialog import MgmtSubmitJobDialog  # 延迟：仅提交作业弹窗
 

@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import sys
+import threading
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,20 +34,28 @@ _KV_SECRET_RE = re.compile(
         (?:["']?(?:[a-z0-9_-]*?(?:password|passwd|secret|api[_-]?key|token))["']?)
         \s*(?:=|:)\s*
     )
-    (?P<quote>["']?)
-    (?!\[REDACTED)
-    (?P<value>[^\s"'&,;)}\]]+)
-    (?P=quote)
+    (?:
+        (?P<q>["'])
+        (?!\[REDACTED)
+        (?P<qval>(?:\\.|(?!(?P=q))[^\r\n])*)
+        (?P=q)
+        |
+        (?!\[REDACTED)
+        (?P<uval>[^\s"'&,;)}\]]+)
+    )
     """
 )
 
 ExcepthookType = Callable[
     [type[BaseException], BaseException, TracebackType | None], Any
 ]
+ThreadExcepthookType = Callable[[threading.ExceptHookArgs], Any]
 
 _fault_file_handle: IO[str] | None = None
 _installed_hook: ExcepthookType | None = None
 _previous_hook: ExcepthookType | None = None
+_installed_thread_hook: ThreadExcepthookType | None = None
+_previous_thread_hook: ThreadExcepthookType | None = None
 
 
 def default_crash_dir() -> Path:
@@ -66,7 +75,7 @@ def redact_secrets(text: str) -> str:
     redacted = _AP_PAT_RE.sub("[REDACTED_PAT]", redacted)
     redacted = _URL_CRED_RE.sub(r"\1[REDACTED]:[REDACTED]@", redacted)
     redacted = _KV_SECRET_RE.sub(
-        lambda m: f"{m.group('prefix')}{m.group('quote')}[REDACTED]{m.group('quote')}",
+        lambda m: f"{m.group('prefix')}{m.group('q') or ''}[REDACTED]{m.group('q') or ''}",
         redacted,
     )
     return redacted
@@ -163,6 +172,7 @@ def install_crash_handler(
     Returns the resolved crash report directory.
     """
     global _fault_file_handle, _installed_hook, _previous_hook
+    global _installed_thread_hook, _previous_thread_hook
 
     target_dir = Path(crash_dir) if crash_dir is not None else default_crash_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -204,14 +214,59 @@ def install_crash_handler(
     _previous_hook = previous
     _installed_hook = _crash_excepthook
     sys.excepthook = _crash_excepthook
+
+    current_thread_hook = threading.excepthook
+    if (
+        _installed_thread_hook is not None
+        and current_thread_hook is _installed_thread_hook
+        and _previous_thread_hook is not None
+    ):
+        prev_thread_hook = _previous_thread_hook
+    else:
+        prev_thread_hook = current_thread_hook
+
+    def _crash_thread_excepthook(args: threading.ExceptHookArgs) -> Any:
+        exc_type = args.exc_type
+        exc_value = args.exc_value
+        exc_tb = args.exc_traceback
+        if (
+            exc_type is not None
+            and exc_value is not None
+            and not (isinstance(exc_type, type) and issubclass(exc_type, KeyboardInterrupt))
+        ):
+            try:
+                write_crash_report(
+                    exc_type,
+                    exc_value,
+                    exc_tb,
+                    crash_dir=target_dir,
+                    max_reports=max_reports,
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                pass
+        if prev_thread_hook is not None:
+            return prev_thread_hook(args)
+        return None
+
+    _previous_thread_hook = prev_thread_hook
+    _installed_thread_hook = _crash_thread_excepthook
+    threading.excepthook = _crash_thread_excepthook
     return target_dir
 
 
 def uninstall_crash_handler() -> None:
-    """Restore the previous ``sys.excepthook`` and close the faulthandler log."""
-    global _installed_hook, _previous_hook
+    """Restore the previous ``sys.excepthook`` / ``threading.excepthook`` and close faulthandler log."""
+    global _installed_hook, _previous_hook, _installed_thread_hook, _previous_thread_hook
     if _installed_hook is not None and sys.excepthook is _installed_hook and _previous_hook is not None:
         sys.excepthook = _previous_hook
     _installed_hook = None
     _previous_hook = None
+    if (
+        _installed_thread_hook is not None
+        and threading.excepthook is _installed_thread_hook
+        and _previous_thread_hook is not None
+    ):
+        threading.excepthook = _previous_thread_hook
+    _installed_thread_hook = None
+    _previous_thread_hook = None
     _close_faulthandler_file()

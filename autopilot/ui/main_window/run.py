@@ -150,6 +150,29 @@ class RunMixin(_Base):
             self._start_worker([tc], tc.name, self._project_maps(), report=True,
                                allow_parallel=False, on_finished=on_finished)
 
+    def _load_cases_safely(
+        self, paths: list[str], *, filter_execute: bool = False
+    ) -> tuple[list[TestCase], list[tuple[str, Exception]]]:
+        """逐个加载用例文件，隔离单个损坏文件避免整批崩溃。"""
+        cases: list[TestCase] = []
+        errors: list[tuple[str, Exception]] = []
+        for path in paths:
+            # noinspection PyBroadException
+            try:
+                tc = load_case(path)
+            except Exception as exc:  # noqa: BLE001
+                errors.append((path, exc))
+                self.console.log(
+                    f"加载用例失败（已跳过）：{os.path.basename(path)} — {exc}",
+                    "运行",
+                    "ERROR",
+                )
+                continue
+            if filter_execute and not getattr(tc, "is_execute", True):
+                continue
+            cases.append(tc)
+        return cases, errors
+
     def run_suite(self, *, allow_parallel: bool = True, unattended: bool = False) -> bool:
         """批量执行当前工程目录下所有用例（异步），完成后生成 HTML 报告。
 
@@ -163,14 +186,22 @@ class RunMixin(_Base):
         if self._worker is not None and self._worker.isRunning():
             self.console.log("已有执行进行中，请先停止当前执行", "运行", "WARNING")
             return False
-        cases = [
-            tc
-            for tc in (load_case(p) for p in discover_cases(self.project_dir))
-            if getattr(tc, "is_execute", True)
-        ]
+        ensure_saved = getattr(self, "_ensure_saved_before_action", None)
+        if callable(ensure_saved) and not ensure_saved("批量运行", unattended=unattended):
+            return False
+        cases, load_errors = self._load_cases_safely(
+            discover_cases(self.project_dir), filter_execute=True
+        )
         maps = [load_map(p) for p in discover_maps(self.project_dir)]
         if not cases:
-            self.console.log("工程目录下没有用例", "运行", "WARNING")
+            if load_errors:
+                self.console.log(
+                    f"工程目录下 {len(load_errors)} 个用例加载失败，没有可执行的有效用例",
+                    "运行",
+                    "ERROR",
+                )
+            else:
+                self.console.log("工程目录下没有用例", "运行", "WARNING")
             return False
         if not self._platform_guard(cases, unattended=unattended):
             return False
@@ -191,6 +222,9 @@ class RunMixin(_Base):
             return False
         if not self.project_dir or not os.path.isdir(self.project_dir):
             self.console.log("没有有效的工程目录", "运行", "WARNING")
+            return False
+        ensure_saved = getattr(self, "_ensure_saved_before_action", None)
+        if callable(ensure_saved) and not ensure_saved("执行测试计划"):
             return False
 
         tp = None
@@ -252,7 +286,18 @@ class RunMixin(_Base):
         if self._worker is not None and self._worker.isRunning():
             self.console.log("已有执行进行中，请先停止当前执行", "运行", "WARNING")
             return
-        cases = [load_case(p) for p in paths]
+        ensure_saved = getattr(self, "_ensure_saved_before_action", None)
+        if callable(ensure_saved) and not ensure_saved("批量运行已勾选用例"):
+            return
+        cases, load_errors = self._load_cases_safely(paths)
+        if not cases:
+            if load_errors:
+                self.console.log(
+                    f"勾选的 {len(load_errors)} 个用例均加载失败，已取消运行",
+                    "运行",
+                    "ERROR",
+                )
+            return
         if not self._platform_guard(cases):
             return
         self.console.log(f"批量运行：共 {len(cases)} 个勾选用例", "运行")

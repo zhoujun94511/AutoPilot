@@ -149,6 +149,9 @@ ACTIONS: tuple[ActionSpec, ...] = (
     ActionSpec("authoring.ai_assist", "AI 辅助编写…", "authoring_ai_assist",
                icon="mdi6.robot-outline",
                tip="用一句话描述操作，在设备上编写可运行的用例"),
+    ActionSpec("authoring.ai_refine", "AI 精修当前用例", "authoring_ai_refine",
+               icon="mdi6.auto-fix",
+               tip="一键精修当前打开的用例：去重冗余等待、提取变量、补全步骤说明与断言"),
     ActionSpec("mgmt.open", "打开管理台", "mgmt_open_web",
                icon="mdi6.open-in-new",
                tip="浏览器打开管理台（已登录可免二次登录）"),
@@ -202,6 +205,7 @@ MENUS: tuple = (
     ]),
     ("AI(&A)", [
         "authoring.ai_assist",
+        "authoring.ai_refine",
     ]),
     # 视图(&V) 菜单在主窗口动态生成（dock 显隐 + 重置布局）
     # 帮助(&H) 菜单在主窗口生成（关于/文档）

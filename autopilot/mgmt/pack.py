@@ -12,7 +12,19 @@ import os
 import zipfile
 from pathlib import Path
 
-from ..authoring.gate import ReleaseApproval, pending_case_digest
+try:
+    from ..authoring.gate import ReleaseApproval, pending_case_digest
+except ImportError:  # headless autopilot-core wheel omits autopilot.authoring
+    from dataclasses import dataclass, field
+
+    @dataclass
+    class ReleaseApproval:  # type: ignore[no-redef]
+        actor: str = ""
+        approved_at: str = ""
+        digests: dict[str, str] = field(default_factory=dict)
+
+    def pending_case_digest(_root: Path, _rel: str, _content: bytes) -> str:
+        return ""
 
 # 目录名整段跳过（任意层级）
 _SKIP_DIR_NAMES = {

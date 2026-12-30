@@ -56,6 +56,7 @@ class ExecutionWorker(QThread):
         self.control = RunControl()
         self._context_lock = threading.Lock()
         self._active_contexts: set[object] = set()
+        self._ctx_by_thread: dict[int, object] = {}
 
     @property
     def project_dir(self) -> str:
@@ -84,8 +85,21 @@ class ExecutionWorker(QThread):
             threading.Thread(target=terminate_children, name="cancel-execution-children", daemon=True).start()
 
     def _track_context(self, ctx) -> None:
+        tid = threading.get_ident()
         with self._context_lock:
+            # 同一线程同一时刻只有一个活跃 ctx：新 attempt 开始意味着上一个已结束
+            prev = self._ctx_by_thread.get(tid)
+            if prev is not None:
+                self._active_contexts.discard(prev)
+            self._ctx_by_thread[tid] = ctx
             self._active_contexts.add(ctx)
+
+    def _release_context(self) -> None:
+        tid = threading.get_ident()
+        with self._context_lock:
+            ctx = self._ctx_by_thread.pop(tid, None)
+            if ctx is not None:
+                self._active_contexts.discard(ctx)
 
     def request_pause(self) -> None:
         self.control.request_pause()
@@ -98,6 +112,7 @@ class ExecutionWorker(QThread):
         self.stepDone.emit(sr)
 
     def _emit_case(self, rr) -> None:
+        self._release_context()  # 用例（含重试）结束，不再需要 request_stop 终止其子进程
         # noinspection PyUnresolvedReferences
         self.caseDone.emit(rr)
 
@@ -156,6 +171,9 @@ class ExecutionWorker(QThread):
                 )],
             )
         finally:
+            with self._context_lock:
+                self._active_contexts.clear()
+                self._ctx_by_thread.clear()
             if suite is None:
                 suite = SuiteResult(
                     name=self._name,
